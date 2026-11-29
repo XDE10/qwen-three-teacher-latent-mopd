@@ -85,7 +85,8 @@ def copy_suite_candidate(local_dir, target_dir, suite):
     return dst
 
 
-def suite_expected_identity(suite, candidate_path, *, code_image, evalplus_image, samples_per_task, root=ROOT):
+def suite_expected_identity(suite, candidate_path, *, code_image, evalplus_image, samples_per_task, root=None):
+    base_root = ROOT if root is None else root
     cand_sha = file_sha256(candidate_path)
     if suite == 'code_dev':
         return {
@@ -94,7 +95,7 @@ def suite_expected_identity(suite, candidate_path, *, code_image, evalplus_image
             'image_id': code_image or DEFAULT_IMAGE,
         }
     _, official_rel = OFFICIAL[suite]
-    official_path = Path(root) / official_rel
+    official_path = Path(base_root) / official_rel
     return {
         'scoring_protocol_version': EVALPLUS_PROTOCOL_VERSION,
         'candidate_sha256': cand_sha,
@@ -105,8 +106,9 @@ def suite_expected_identity(suite, candidate_path, *, code_image, evalplus_image
 
 
 def plan_suite_actions(local_dir, requested_suites, existing_suites, *,
-                       code_image, evalplus_image, samples_per_task, force=False, root=ROOT):
+                       code_image, evalplus_image, samples_per_task, force=False, root=None):
     """Pre-flight per-suite reuse and conflict check before any candidate copy or scoring."""
+    base_root = ROOT if root is None else root
     local = Path(os.path.expanduser(local_dir))
     if not local.is_dir():
         raise ScoreError(f'Candidate folder not found: {local}')
@@ -125,7 +127,7 @@ def plan_suite_actions(local_dir, requested_suites, existing_suites, *,
             code_image=code_image,
             evalplus_image=evalplus_image,
             samples_per_task=samples_per_task,
-            root=root,
+            root=base_root,
         )
         if suite in OFFICIAL and expected['dataset_sha256'] is None:
             actions[suite] = ('skip_no_dataset', expected)
@@ -208,9 +210,10 @@ def score_code_dev(candidates, out, image):
     }
 
 
-def score_evalplus(suite, candidates, out, image, samples_per_task=1, root=ROOT):
+def score_evalplus(suite, candidates, out, image, samples_per_task=1, root=None):
+    base_root = ROOT if root is None else root
     dataset, official = OFFICIAL[suite]
-    official_path = Path(root) / official
+    official_path = Path(base_root) / official
     if not official_path.is_file():
         return {'status': 'skipped', 'reason': f'{official} missing; run python -m scripts.restore_official_benchmarks'}
     if out.exists():

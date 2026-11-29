@@ -261,6 +261,7 @@ def test_score_code_local_v3_incremental_reuse_and_conflict_rejection(tmp_path, 
     assert set(saved_scores['suites']) == {'code_dev', 'mbppplus'}
     assert saved_scores['suites']['code_dev']['candidate_sha256']
     assert saved_scores['suites']['mbppplus']['samples_per_task'] == 2
+    assert saved_scores['suites']['mbppplus']['dataset_sha256'] == scorer.file_sha256(official_mbpp)
 
     # 4. Exact repeat -> reuses without re-scoring
     assert scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
