@@ -8,6 +8,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -77,12 +79,32 @@ def file_sha256(path):
 
 
 def copy_suite_candidate(local_dir, target_dir, suite):
-    """Copy one requested <suite>.candidates.jsonl without touching other suites."""
+    """Copy one requested <suite>.candidates.jsonl atomically without touching other suites."""
     target_dir.mkdir(parents=True, exist_ok=True)
     src = Path(local_dir) / f'{suite}.candidates.jsonl'
     dst = target_dir / f'{suite}.candidates.jsonl'
-    shutil.copyfile(src, dst)
+    tmp = target_dir / f'.{suite}.candidates.{time.time_ns()}.tmp'
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
     return dst
+
+
+def promote_staged_dir(staged_dir, target_dir):
+    """Replace target_dir with staged_dir safely without losing target_dir if promotion fails."""
+    if not staged_dir.exists():
+        return
+    backup = None
+    if target_dir.exists():
+        backup = target_dir.with_name(f'.backup-{target_dir.name}-{time.time_ns()}')
+        target_dir.rename(backup)
+    try:
+        shutil.move(str(staged_dir), str(target_dir))
+    except Exception:
+        if backup is not None and backup.exists() and not target_dir.exists():
+            backup.rename(target_dir)
+        raise
+    if backup is not None and backup.exists():
+        shutil.rmtree(backup)
 
 
 def suite_expected_identity(suite, candidate_path, *, code_image, evalplus_image, samples_per_task, root=None):
@@ -356,10 +378,10 @@ def main(argv=None):
             if action == 'missing':
                 if has_valid_prev:
                     say(f'{model}: {suite}: candidates missing; preserving existing verified score and marking run incomplete')
-                    status = 1
                 else:
                     scores['suites'][suite] = {'status': 'no candidates', 'source': str(source)}
                     mutated = True
+                status = 1
             elif action == 'skip_no_image':
                 if has_valid_prev:
                     say(f'{model}: {suite}: no EvalPlus image; preserving existing verified score and marking run incomplete')
@@ -380,23 +402,43 @@ def main(argv=None):
                     mutated = True
                 status = 1
             else:
-                candidates = copy_suite_candidate(local_dir, out / 'candidates', suite)
-                if suite == 'code_dev':
-                    say(f'{model}: code_dev ...')
-                    entry = score_code_dev(candidates, out / 'code_dev', a.code_image)
-                else:
-                    say(f'{model}: {suite} (n={a.samples_per_task}) ...')
-                    entry = score_evalplus(
-                        suite, candidates, out / suite, a.evalplus_image,
-                        samples_per_task=a.samples_per_task,
-                    )
-                entry.update(expected)
-                entry['source'] = str(source)
-                scores['suites'][suite] = entry
-                mutated = True
-            say(f'{model}: {suite}: {json.dumps(scores["suites"][suite], ensure_ascii=False)[:300]}')
-            if scores['suites'][suite].get('status') in ('failed', 'executed_without_results_file'):
-                status = 1
+                with tempfile.TemporaryDirectory(prefix=f'.staging-{suite}-', dir=out) as staging_root:
+                    staging = Path(staging_root)
+                    staged_candidates = copy_suite_candidate(local_dir, staging / 'candidates', suite)
+                    staged_suite_dir = staging / suite
+                    if suite == 'code_dev':
+                        say(f'{model}: code_dev ...')
+                        entry = score_code_dev(staged_candidates, staged_suite_dir, a.code_image)
+                    else:
+                        say(f'{model}: {suite} (n={a.samples_per_task}) ...')
+                        entry = score_evalplus(
+                            suite, staged_candidates, staged_suite_dir, a.evalplus_image,
+                            samples_per_task=a.samples_per_task,
+                        )
+                    entry.update(expected)
+                    entry['source'] = str(source)
+                    succeeded = entry.get('status') in ('scored', 'executed')
+                    if succeeded:
+                        copy_suite_candidate(staging / 'candidates', out / 'candidates', suite)
+                        promote_staged_dir(staged_suite_dir, out / suite)
+                        scores['suites'][suite] = entry
+                        mutated = True
+                    elif has_valid_prev:
+                        say(
+                            f'{model}: {suite}: re-scoring failed (status={entry.get("status")!r}); '
+                            'preserving existing verified score, candidates, and artifacts'
+                        )
+                        status = 1
+                    else:
+                        copy_suite_candidate(staging / 'candidates', out / 'candidates', suite)
+                        promote_staged_dir(staged_suite_dir, out / suite)
+                        scores['suites'][suite] = entry
+                        mutated = True
+                        status = 1
+            if suite in scores['suites']:
+                say(f'{model}: {suite}: {json.dumps(scores["suites"][suite], ensure_ascii=False)[:300]}')
+                if scores['suites'][suite].get('status') in ('failed', 'executed_without_results_file'):
+                    status = 1
         if mutated:
             (out / 'scores.json').write_text(json.dumps(scores, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             say(f'{model}: wrote {out / "scores.json"}')

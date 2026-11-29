@@ -337,18 +337,43 @@ def test_score_code_local_v3_incremental_reuse_and_conflict_rejection(tmp_path, 
     assert (out_dir / 'scores.json').read_bytes() == before_bytes
     (cand_dir / 'mbppplus.candidates.jsonl').write_text(saved_cand, encoding='utf-8')
 
-    # 10. Container execution without results file must return non-zero exit code
-    monkeypatch.setattr(
-        scorer,
-        'score_evalplus',
-        lambda suite, candidates, out, image, samples_per_task=1, root=fake_root: {
+    # 10. --force failure (executed_without_results_file) on an existing valid suite must preserve old score, candidates & artifacts and return 1
+    existing_artifact = out_dir / 'mbppplus' / 'samples_eval_results.json'
+    existing_artifact.parent.mkdir(parents=True, exist_ok=True)
+    existing_artifact.write_text('{"preserved": true}\n', encoding='utf-8')
+    prev_cand_bytes = (out_dir / 'candidates' / 'mbppplus.candidates.jsonl').read_bytes()
+    (cand_dir / 'mbppplus.candidates.jsonl').write_text(
+        '{"task_id": "Mbpp/1", "sample_index": 0, "text": "v3-failing-force"}\n', encoding='utf-8'
+    )
+
+    def fake_evalplus_no_results(suite, candidates, out, image, samples_per_task=1, root=fake_root):
+        Path(out).mkdir(parents=True, exist_ok=True)
+        (Path(out) / 'evaluate.log').write_text('no results produced\n', encoding='utf-8')
+        return {
             'status': 'executed_without_results_file',
             'image_id': image,
             'samples_per_task': samples_per_task,
-        },
-    )
+        }
+
+    monkeypatch.setattr(scorer, 'score_evalplus', fake_evalplus_no_results)
     assert scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
                         '--evalplus-image', ep_img, '--scores-root', str(scores_root), '--force']) == 1
+    assert (out_dir / 'scores.json').read_bytes() == before_bytes
+    assert (out_dir / 'candidates' / 'mbppplus.candidates.jsonl').read_bytes() == prev_cand_bytes
+    assert existing_artifact.read_text(encoding='utf-8') == '{"preserved": true}\n'
+
+    # 11. Mixed request on a fresh scores dir where one explicitly requested suite lacks candidates:
+    #     must save the succeeding suite AND return non-zero exit code 1.
+    fresh_cand = tmp_path / 'model_b'
+    fresh_cand.mkdir()
+    (fresh_cand / 'code_dev.candidates.jsonl').write_text('{"sample_id": "c1", "text": "pass"}\n', encoding='utf-8')
+    fresh_scores = tmp_path / 'fresh_scores'
+    assert scorer.main([str(fresh_cand), '--suites', 'code_dev', 'mbppplus',
+                        '--code-image', code_img, '--evalplus-image', ep_img,
+                        '--scores-root', str(fresh_scores)]) == 1
+    fresh_doc = json.loads((fresh_scores / 'local' / 'model_b' / 'scores.json').read_text(encoding='utf-8'))
+    assert fresh_doc['suites']['code_dev']['status'] == 'scored'
+    assert fresh_doc['suites']['mbppplus']['status'] == 'no candidates'
 
 
 # ---------------------------------------------------------------------------
@@ -544,3 +569,16 @@ def test_verify_scores_record_passes_repo_scores_and_rejects_tampering():
     bad_p['dev']['math_256_reviewed']['mcnemar_exact_two_sided_p'] = 0.05
     with pytest.raises(ValueError, match='McNemar p-value mismatch'):
         verify_scores_record(bad_p)
+
+    # Fractional discordant counts must be rejected even if marginal differences match
+    bad_float = copy.deepcopy(scores)
+    bad_float['dev']['code_logic_128']['code_dev']['only_60'] += 0.5
+    bad_float['dev']['code_logic_128']['code_dev']['only_70'] += 0.5
+    with pytest.raises(ValueError, match='must be an integer'):
+        verify_scores_record(bad_float)
+
+    # Boolean values must not pass integer checks
+    bad_bool = copy.deepcopy(scores)
+    bad_bool['dev']['small_per_checkpoint']['70']['truncated']['math_dev'] = True
+    with pytest.raises(ValueError, match='must be an integer'):
+        verify_scores_record(bad_bool)

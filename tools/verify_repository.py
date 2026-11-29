@@ -95,6 +95,12 @@ def _require_sha256(value, label):
         raise ValueError(f'Invalid SHA-256 format for {label}: {value!r}')
 
 
+def _require_int(value, label):
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f'{label} must be an integer, got {value!r}')
+    return value
+
+
 def _require_pct(value, label):
     if not isinstance(value, (int, float)) or isinstance(value, bool) or not (0.0 <= float(value) <= 100.0):
         raise ValueError(f'Percentage out of [0, 100] for {label}: {value!r}')
@@ -110,6 +116,11 @@ def _exact_mcnemar_two_sided_p(only_a, only_b):
 
 
 def _verify_paired_contingency(n, c60, c70, only60, only70, label):
+    n = _require_int(n, f'{label}.n')
+    c60 = _require_int(c60, f'{label}.correct_60')
+    c70 = _require_int(c70, f'{label}.correct_70')
+    only60 = _require_int(only60, f'{label}.only60')
+    only70 = _require_int(only70, f'{label}.only70')
     if min(only60, only70) < 0:
         raise ValueError(f'{label} discordant counts must be non-negative')
     both_correct = c60 - only60
@@ -137,8 +148,8 @@ def verify_scores_record(scores):
     dev = scores.get('dev')
     if not isinstance(dev, dict):
         raise ValueError('scores.json is missing dev section')
-    small_n = dev.get('small_per_task')
-    if not isinstance(small_n, int) or small_n <= 0:
+    small_n = _require_int(dev.get('small_per_task'), 'dev.small_per_task')
+    if small_n <= 0:
         raise ValueError('dev.small_per_task must be a positive integer')
     small_ckpts = dev.get('small_per_checkpoint', {})
     if set(small_ckpts) != {'60', '70', '80'}:
@@ -150,7 +161,9 @@ def verify_scores_record(scores):
         if set(correct) != dev_domains or set(truncated) != dev_domains:
             raise ValueError(f'dev.small_per_checkpoint[{step_key}] missing required domains')
         for dom in dev_domains:
-            if not (0 <= correct[dom] <= small_n and 0 <= truncated[dom] <= small_n):
+            c_val = _require_int(correct[dom], f'dev.small_per_checkpoint[{step_key}].correct.{dom}')
+            t_val = _require_int(truncated[dom], f'dev.small_per_checkpoint[{step_key}].truncated.{dom}')
+            if not (0 <= c_val <= small_n and 0 <= t_val <= small_n):
                 raise ValueError(f'Out-of-range dev counts for step {step_key} domain {dom}')
         expected_macro = 100.0 * sum(correct.values()) / (len(dev_domains) * small_n)
         if not math.isclose(item['macro_pct'], expected_macro, abs_tol=1e-9):
@@ -158,11 +171,13 @@ def verify_scores_record(scores):
 
     for block_name in ('math_256_reviewed', 'math_both_finished'):
         block = dev[block_name]
-        n = block['n']
+        n = _require_int(block['n'], f'dev.{block_name}.n')
         if n <= 0:
             raise ValueError(f'dev.{block_name}.n must be positive')
-        c60, c70 = block['correct']['60'], block['correct']['70']
-        t60, t70 = block['truncated']['60'], block['truncated']['70']
+        c60 = _require_int(block['correct']['60'], f'dev.{block_name}.correct.60')
+        c70 = _require_int(block['correct']['70'], f'dev.{block_name}.correct.70')
+        t60 = _require_int(block['truncated']['60'], f'dev.{block_name}.truncated.60')
+        t70 = _require_int(block['truncated']['70'], f'dev.{block_name}.truncated.70')
         if not (0 <= c60 <= n and 0 <= c70 <= n and 0 <= t60 <= n and 0 <= t70 <= n):
             raise ValueError(f'dev.{block_name} counts out of [0, {n}]')
         _verify_paired_contingency(n, c60, c70, block['only60'], block['only70'], f'dev.{block_name}')
@@ -181,9 +196,11 @@ def verify_scores_record(scores):
 
     for dom in ('code_dev', 'logic_dev'):
         block = dev['code_logic_128'][dom]
-        n = block['n']
-        c60, c70 = block['correct_60'], block['correct_70']
-        t60, t70 = block['truncated_60'], block['truncated_70']
+        n = _require_int(block['n'], f'dev.code_logic_128.{dom}.n')
+        c60 = _require_int(block['correct_60'], f'dev.code_logic_128.{dom}.correct_60')
+        c70 = _require_int(block['correct_70'], f'dev.code_logic_128.{dom}.correct_70')
+        t60 = _require_int(block['truncated_60'], f'dev.code_logic_128.{dom}.truncated_60')
+        t70 = _require_int(block['truncated_70'], f'dev.code_logic_128.{dom}.truncated_70')
         if n <= 0 or not (0 <= c60 <= n and 0 <= c70 <= n and 0 <= t60 <= n and 0 <= t70 <= n):
             raise ValueError(f'dev.code_logic_128.{dom} counts out of range')
         _verify_paired_contingency(n, c60, c70, block['only_60'], block['only_70'], f'dev.code_logic_128.{dom}')
@@ -197,26 +214,35 @@ def verify_scores_record(scores):
     for name, b in scores['benchmarks'].items():
         for field in ('paper_base_pct', 'paper_62_pct', 'local_70_original_pct', 'local_70_review_pct'):
             _require_pct(b[field], f'{name}.{field}')
-        sq, sa, ga, ta = b['scored_questions'], b['scored_answers'], b['generated_answers'], b['truncated_answers']
+        sq = _require_int(b['scored_questions'], f'benchmarks.{name}.scored_questions')
+        sa = _require_int(b['scored_answers'], f'benchmarks.{name}.scored_answers')
+        ga = _require_int(b['generated_answers'], f'benchmarks.{name}.generated_answers')
+        ta = _require_int(b['truncated_answers'], f'benchmarks.{name}.truncated_answers')
         sampling = b['local_original_sampling']
+        sn = _require_int(sampling['n'], f'benchmarks.{name}.local_original_sampling.n')
+        ss = _require_int(sampling['samples'], f'benchmarks.{name}.local_original_sampling.samples')
         if sq <= 0 or sa <= 0 or ga < sa or not (0 <= ta <= ga):
             raise ValueError(f'benchmarks.{name} invalid question/answer/truncation counts')
-        if sampling['n'] * sampling['samples'] != ga:
+        if sn * ss != ga:
             raise ValueError(f'benchmarks.{name} sampling n*samples != generated_answers')
-        if sq * sampling['samples'] != sa:
+        if sq * ss != sa:
             raise ValueError(f'benchmarks.{name} scored_questions*samples != scored_answers')
         if 'diagnostic_retest' in b:
             retest = b['diagnostic_retest']
-            if retest['n'] != sa or not (0 <= retest['correct'] <= retest['n']):
+            rn = _require_int(retest['n'], f'benchmarks.{name}.diagnostic_retest.n')
+            rc = _require_int(retest['correct'], f'benchmarks.{name}.diagnostic_retest.correct')
+            if rn != sa or not (0 <= rc <= rn):
                 raise ValueError(f'benchmarks.{name}.diagnostic_retest invalid counts')
-            expected_retest = 100.0 * retest['correct'] / retest['n']
+            expected_retest = 100.0 * rc / rn
             if not math.isclose(retest['score_pct'], expected_retest, abs_tol=1e-9):
                 raise ValueError(f'benchmarks.{name}.diagnostic_retest score_pct mismatch')
         if 'local_fixture' in b:
             lf = b['local_fixture']
-            if lf['scored_questions'] != sq or not (0 <= lf['full_credit_n'] <= sq):
+            lf_sq = _require_int(lf['scored_questions'], f'benchmarks.{name}.local_fixture.scored_questions')
+            lf_fc = _require_int(lf['full_credit_n'], f'benchmarks.{name}.local_fixture.full_credit_n')
+            if lf_sq != sq or not (0 <= lf_fc <= sq):
                 raise ValueError(f'benchmarks.{name}.local_fixture invalid counts')
-            expected_full = 100.0 * lf['full_credit_n'] / sq
+            expected_full = 100.0 * lf_fc / sq
             if not math.isclose(lf['full_credit_pct'], expected_full, abs_tol=1e-9):
                 raise ValueError(f'benchmarks.{name}.local_fixture full_credit_pct mismatch')
             if not math.isclose(lf['full_credit_pct'] + lf['partial_credit_pp'], b['local_70_original_pct'], abs_tol=1e-9):
