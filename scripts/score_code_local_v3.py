@@ -84,8 +84,12 @@ def copy_suite_candidate(local_dir, target_dir, suite):
     src = Path(local_dir) / f'{suite}.candidates.jsonl'
     dst = target_dir / f'{suite}.candidates.jsonl'
     tmp = target_dir / f'.{suite}.candidates.{time.time_ns()}.tmp'
-    shutil.copyfile(src, tmp)
-    os.replace(tmp, dst)
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
     return dst
 
 
@@ -96,10 +100,9 @@ def write_scores_atomic(scores_path, payload):
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         os.replace(tmp, scores_path)
-    except Exception:
+    finally:
         if tmp.exists():
             tmp.unlink()
-        raise
 
 
 def commit_suite_artifacts(out_dir, suite, staged_cand_dir, staged_suite_dir, scores_payload):
@@ -127,7 +130,8 @@ def commit_suite_artifacts(out_dir, suite, staged_cand_dir, staged_suite_dir, sc
             if suite_dst.exists():
                 suite_backup = out_dir / f'.backup-{suite}-{stamp}'
                 suite_dst.rename(suite_backup)
-            shutil.move(str(staged_suite_dir), str(suite_dst))
+            # Same-filesystem rename inside out_dir avoids shutil.move's partial copytree fallback.
+            staged_suite_dir.rename(suite_dst)
             suite_promoted = True
         copy_suite_candidate(staged_cand_dir, cand_dir, suite)
         cand_created = True
@@ -142,10 +146,12 @@ def commit_suite_artifacts(out_dir, suite, staged_cand_dir, staged_suite_dir, sc
                 cand_dst.unlink()
         elif cand_backup is not None and cand_backup.is_file():
             cand_backup.unlink()
-        if suite_promoted and suite_dst.exists():
-            shutil.rmtree(suite_dst)
-        if suite_backup is not None and suite_backup.exists() and not suite_dst.exists():
+        if suite_backup is not None and suite_backup.exists():
+            if suite_dst.exists():
+                shutil.rmtree(suite_dst)
             suite_backup.rename(suite_dst)
+        elif suite_promoted and suite_dst.exists():
+            shutil.rmtree(suite_dst)
         raise
     else:
         if cand_backup is not None and cand_backup.is_file():

@@ -392,18 +392,46 @@ def test_score_code_local_v3_incremental_reuse_and_conflict_rejection(tmp_path, 
             'image_id': image,
         }
 
+    # 12a. Fault injection A1: staged suite rename fails after backup -> restores backup cleanly with zero residue
     monkeypatch.setattr(scorer, 'score_evalplus', fake_evalplus_ok_staged)
-    real_move = scorer.shutil.move
-    monkeypatch.setattr(scorer.shutil, 'move', lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError('dir locked')))
+    real_rename = Path.rename
+
+    def fail_staged_rename(self, target):
+        if '.staging-mbppplus-' in str(self) and Path(target) == out_dir / 'mbppplus':
+            raise PermissionError('dir locked')
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, 'rename', fail_staged_rename)
     with pytest.raises(PermissionError, match='dir locked'):
         scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
                      '--evalplus-image', ep_img, '--scores-root', str(scores_root), '--force'])
-    monkeypatch.setattr(scorer.shutil, 'move', real_move)
+    monkeypatch.setattr(Path, 'rename', real_rename)
     assert (out_dir / 'scores.json').read_bytes() == before_bytes
     assert (out_dir / 'candidates' / 'mbppplus.candidates.jsonl').read_bytes() == prev_cand_bytes
     assert existing_artifact.read_text(encoding='utf-8') == '{"preserved": true}\n'
     assert not list(out_dir.glob('.backup-*'))
     assert not list(out_dir.glob('.scores.*.tmp'))
+
+    # 12b. Fault injection A2: candidate os.replace fails AFTER suite dir was promoted ->
+    #      rolls back suite dir from backup AND cleans up .candidates.*.tmp with zero residue
+    real_replace = scorer.os.replace
+
+    def fail_candidate_replace(src, dst):
+        if Path(dst) == out_dir / 'candidates' / 'mbppplus.candidates.jsonl':
+            raise PermissionError('candidate locked')
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(scorer.os, 'replace', fail_candidate_replace)
+    with pytest.raises(PermissionError, match='candidate locked'):
+        scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
+                     '--evalplus-image', ep_img, '--scores-root', str(scores_root), '--force'])
+    monkeypatch.setattr(scorer.os, 'replace', real_replace)
+    assert (out_dir / 'scores.json').read_bytes() == before_bytes
+    assert (out_dir / 'candidates' / 'mbppplus.candidates.jsonl').read_bytes() == prev_cand_bytes
+    assert existing_artifact.read_text(encoding='utf-8') == '{"preserved": true}\n'
+    assert not list(out_dir.glob('.backup-*'))
+    assert not list(out_dir.glob('.scores.*.tmp'))
+    assert not list((out_dir / 'candidates').glob('.*.tmp'))
 
     # 13. Fault injection B: if a later suite raises an exception, the earlier committed suite already has
     #     matching candidate, output dir, and scores.json on disk, while the failing suite leaves no partial state.
