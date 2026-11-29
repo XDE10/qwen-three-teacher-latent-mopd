@@ -375,6 +375,68 @@ def test_score_code_local_v3_incremental_reuse_and_conflict_rejection(tmp_path, 
     assert fresh_doc['suites']['code_dev']['status'] == 'scored'
     assert fresh_doc['suites']['mbppplus']['status'] == 'no candidates'
 
+    # 12. Fault injection A: locked/failing suite directory promotion during --force must roll back cleanly
+    #     so old scores.json, old candidate copy, and old suite artifacts all stay on the previous batch.
+    def fake_evalplus_ok_staged(suite, candidates, out, image, samples_per_task=1, root=fake_root):
+        Path(out).mkdir(parents=True, exist_ok=True)
+        (Path(out) / 'samples_eval_results.json').write_text('{"new_batch": true}\n', encoding='utf-8')
+        return {
+            'status': 'executed',
+            'tasks': 2,
+            'samples_per_task': samples_per_task,
+            'total_candidates': 2 * samples_per_task,
+            'base_passed': 2,
+            'plus_passed': 2,
+            'pass_at_1_base': 1.0,
+            'pass_at_1_plus': 1.0,
+            'image_id': image,
+        }
+
+    monkeypatch.setattr(scorer, 'score_evalplus', fake_evalplus_ok_staged)
+    real_move = scorer.shutil.move
+    monkeypatch.setattr(scorer.shutil, 'move', lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError('dir locked')))
+    with pytest.raises(PermissionError, match='dir locked'):
+        scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
+                     '--evalplus-image', ep_img, '--scores-root', str(scores_root), '--force'])
+    monkeypatch.setattr(scorer.shutil, 'move', real_move)
+    assert (out_dir / 'scores.json').read_bytes() == before_bytes
+    assert (out_dir / 'candidates' / 'mbppplus.candidates.jsonl').read_bytes() == prev_cand_bytes
+    assert existing_artifact.read_text(encoding='utf-8') == '{"preserved": true}\n'
+    assert not list(out_dir.glob('.backup-*'))
+    assert not list(out_dir.glob('.scores.*.tmp'))
+
+    # 13. Fault injection B: if a later suite raises an exception, the earlier committed suite already has
+    #     matching candidate, output dir, and scores.json on disk, while the failing suite leaves no partial state.
+    crash_cand = tmp_path / 'model_c'
+    crash_cand.mkdir()
+    (crash_cand / 'code_dev.candidates.jsonl').write_text('{"sample_id": "c1", "text": "v-commit"}\n', encoding='utf-8')
+    (crash_cand / 'mbppplus.candidates.jsonl').write_text('{"task_id": "Mbpp/1", "text": "v-crash"}\n', encoding='utf-8')
+    crash_scores = tmp_path / 'crash_scores'
+
+    def fake_code_dev_with_artifact(candidates, out, image):
+        Path(out).mkdir(parents=True, exist_ok=True)
+        (Path(out) / 'student.json').write_text('{"results": []}\n', encoding='utf-8')
+        return {'status': 'scored', 'tasks': 1, 'passed': 1, 'pass_rate': 1.0, 'image_id': image}
+
+    monkeypatch.setattr(scorer, 'score_code_dev', fake_code_dev_with_artifact)
+    monkeypatch.setattr(
+        scorer,
+        'score_evalplus',
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError('subsequent suite boom')),
+    )
+    with pytest.raises(RuntimeError, match='subsequent suite boom'):
+        scorer.main([str(crash_cand), '--suites', 'code_dev', 'mbppplus',
+                     '--code-image', code_img, '--evalplus-image', ep_img,
+                     '--scores-root', str(crash_scores)])
+    crash_out = crash_scores / 'local' / 'model_c'
+    crash_doc = json.loads((crash_out / 'scores.json').read_text(encoding='utf-8'))
+    assert set(crash_doc['suites']) == {'code_dev'}
+    assert crash_doc['suites']['code_dev']['status'] == 'scored'
+    assert (crash_out / 'code_dev' / 'student.json').is_file()
+    assert (crash_out / 'candidates' / 'code_dev.candidates.jsonl').is_file()
+    assert not (crash_out / 'candidates' / 'mbppplus.candidates.jsonl').exists()
+    assert not (crash_out / 'mbppplus').exists()
+
 
 # ---------------------------------------------------------------------------
 # P0-3 & P0-4: Checkpoint pin-steps, fallback ordering & self-contained export

@@ -89,22 +89,69 @@ def copy_suite_candidate(local_dir, target_dir, suite):
     return dst
 
 
-def promote_staged_dir(staged_dir, target_dir):
-    """Replace target_dir with staged_dir safely without losing target_dir if promotion fails."""
-    if not staged_dir.exists():
-        return
-    backup = None
-    if target_dir.exists():
-        backup = target_dir.with_name(f'.backup-{target_dir.name}-{time.time_ns()}')
-        target_dir.rename(backup)
+def write_scores_atomic(scores_path, payload):
+    scores_path = Path(scores_path)
+    scores_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = scores_path.with_name(f'.{scores_path.name}.{time.time_ns()}.tmp')
     try:
-        shutil.move(str(staged_dir), str(target_dir))
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        os.replace(tmp, scores_path)
     except Exception:
-        if backup is not None and backup.exists() and not target_dir.exists():
-            backup.rename(target_dir)
+        if tmp.exists():
+            tmp.unlink()
         raise
-    if backup is not None and backup.exists():
-        shutil.rmtree(backup)
+
+
+def commit_suite_artifacts(out_dir, suite, staged_cand_dir, staged_suite_dir, scores_payload):
+    """Commit candidate copy, suite output dir, and scores.json together with rollback on failure."""
+    out_dir = Path(out_dir)
+    cand_dir = out_dir / 'candidates'
+    cand_dir.mkdir(parents=True, exist_ok=True)
+    cand_dst = cand_dir / f'{suite}.candidates.jsonl'
+    suite_dst = out_dir / suite
+    scores_dst = out_dir / 'scores.json'
+
+    stamp = time.time_ns()
+    cand_backup = None
+    suite_backup = None
+    cand_created = False
+    suite_promoted = False
+    scores_tmp = out_dir / f'.scores.{stamp}.tmp'
+
+    try:
+        scores_tmp.write_text(json.dumps(scores_payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        if cand_dst.is_file():
+            cand_backup = cand_dir / f'.backup-{suite}.candidates.{stamp}.tmp'
+            shutil.copyfile(cand_dst, cand_backup)
+        if staged_suite_dir.exists():
+            if suite_dst.exists():
+                suite_backup = out_dir / f'.backup-{suite}-{stamp}'
+                suite_dst.rename(suite_backup)
+            shutil.move(str(staged_suite_dir), str(suite_dst))
+            suite_promoted = True
+        copy_suite_candidate(staged_cand_dir, cand_dir, suite)
+        cand_created = True
+        os.replace(scores_tmp, scores_dst)
+    except Exception:
+        if scores_tmp.exists():
+            scores_tmp.unlink()
+        if cand_created:
+            if cand_backup is not None and cand_backup.is_file():
+                os.replace(cand_backup, cand_dst)
+            elif cand_dst.is_file():
+                cand_dst.unlink()
+        elif cand_backup is not None and cand_backup.is_file():
+            cand_backup.unlink()
+        if suite_promoted and suite_dst.exists():
+            shutil.rmtree(suite_dst)
+        if suite_backup is not None and suite_backup.exists() and not suite_dst.exists():
+            suite_backup.rename(suite_dst)
+        raise
+    else:
+        if cand_backup is not None and cand_backup.is_file():
+            cand_backup.unlink()
+        if suite_backup is not None and suite_backup.exists():
+            shutil.rmtree(suite_backup)
 
 
 def suite_expected_identity(suite, candidate_path, *, code_image, evalplus_image, samples_per_task, root=None):
@@ -367,7 +414,6 @@ def main(argv=None):
             'suites': existing_suites,
         }
         local_dir = Path(os.path.expanduser(source))
-        mutated = False
         for suite in a.suites:
             action, expected = actions[suite]
             prev_entry = existing_suites.get(suite)
@@ -380,14 +426,14 @@ def main(argv=None):
                     say(f'{model}: {suite}: candidates missing; preserving existing verified score and marking run incomplete')
                 else:
                     scores['suites'][suite] = {'status': 'no candidates', 'source': str(source)}
-                    mutated = True
+                    write_scores_atomic(out / 'scores.json', scores)
                 status = 1
             elif action == 'skip_no_image':
                 if has_valid_prev:
                     say(f'{model}: {suite}: no EvalPlus image; preserving existing verified score and marking run incomplete')
                 else:
                     scores['suites'][suite] = {'status': 'skipped', 'reason': 'no EvalPlus image', 'source': str(source)}
-                    mutated = True
+                    write_scores_atomic(out / 'scores.json', scores)
                 status = 1
             elif action == 'skip_no_dataset':
                 _, official = OFFICIAL[suite]
@@ -399,7 +445,7 @@ def main(argv=None):
                         'reason': f'{official} missing; run python -m scripts.restore_official_benchmarks',
                         'source': str(source),
                     }
-                    mutated = True
+                    write_scores_atomic(out / 'scores.json', scores)
                 status = 1
             else:
                 with tempfile.TemporaryDirectory(prefix=f'.staging-{suite}-', dir=out) as staging_root:
@@ -418,30 +464,27 @@ def main(argv=None):
                     entry.update(expected)
                     entry['source'] = str(source)
                     succeeded = entry.get('status') in ('scored', 'executed')
-                    if succeeded:
-                        copy_suite_candidate(staging / 'candidates', out / 'candidates', suite)
-                        promote_staged_dir(staged_suite_dir, out / suite)
-                        scores['suites'][suite] = entry
-                        mutated = True
-                    elif has_valid_prev:
+                    if succeeded or not has_valid_prev:
+                        next_scores = {
+                            'source': str(source),
+                            'scored_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                            'suites': {**scores['suites'], suite: entry},
+                        }
+                        commit_suite_artifacts(out, suite, staging / 'candidates', staged_suite_dir, next_scores)
+                        scores = next_scores
+                        say(f'{model}: wrote {out / "scores.json"}')
+                        if not succeeded:
+                            status = 1
+                    else:
                         say(
                             f'{model}: {suite}: re-scoring failed (status={entry.get("status")!r}); '
                             'preserving existing verified score, candidates, and artifacts'
                         )
                         status = 1
-                    else:
-                        copy_suite_candidate(staging / 'candidates', out / 'candidates', suite)
-                        promote_staged_dir(staged_suite_dir, out / suite)
-                        scores['suites'][suite] = entry
-                        mutated = True
-                        status = 1
             if suite in scores['suites']:
                 say(f'{model}: {suite}: {json.dumps(scores["suites"][suite], ensure_ascii=False)[:300]}')
                 if scores['suites'][suite].get('status') in ('failed', 'executed_without_results_file'):
                     status = 1
-        if mutated:
-            (out / 'scores.json').write_text(json.dumps(scores, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-            say(f'{model}: wrote {out / "scores.json"}')
     return status
 
 
