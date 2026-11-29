@@ -27,6 +27,26 @@ DATASETS = {
     'minerva': ('math-ai/minervamath', 'ee46ddc498933b1977577953250ca5c66be64f96'),
     'lcb': ('livecodebench/code_generation_lite', '0fe84c3912ea0c4d4a78037083943e8f0c4dd505'),
 }
+# Verified upstream SHA-256 digests for every pinned dataset file above.
+SOURCE_SHA256 = {
+    ('dapo', 'data/dapo-math-17k.parquet'): '534375d6bb8630d22ab46a56e11f2ffec1d288d8f7d04099bc82d68948705941',
+    ('ocr', 'split_0/train-00000-of-00030.parquet'): 'e4f4ee6da02d2b590e4746056e23c3ebabba638f1033a7263530a399938513f2',
+    ('ocr', 'split_0/train-00001-of-00030.parquet'): '24a8fdceb592629f89adb1dcba09aed7de6d1250177f6adeab609161e177b933',
+    ('ocr', 'split_0/train-00002-of-00030.parquet'): '6d06053ed76be49bb7442ca292321438cb82c619783154f9accffa8af75655cc',
+    ('aime24', 'test-00000-of-00001.parquet'): '2602156eb2a0ab64393dc46617a3bfee3451ae3c985a7ea6ac2b55436e094a38',
+    ('aime25', 'test.jsonl'): 'b4e273c02d3e7fe1b74b59eae768fc8230bfb0f79539890cb56f4361caac0331',
+    ('minerva', 'test.jsonl'): 'e04ec2bc1d8f80a0091b4b1989f1ffb366f3583f5bae381546a066d4ccc26e3d',
+    ('lcb', 'test.jsonl'): '2bd02b38beb48e8c46b5b9987095d999ff38cd8efc255ea5d58974317c48f63f',
+    ('lcb', 'test2.jsonl'): '095df7c5daf15f882c51a9deb84085cff1e073495a5dbcf95015a564d485f3a3',
+    ('lcb', 'test3.jsonl'): '28ed26cc83363ce3f1fe2d5fad9f8393077beb1907b167a31bd3b32f80801b79',
+    ('lcb', 'test4.jsonl'): 'd711138ddaebfcf5f8ec6a4283ee677298c0f5c5d374a235af92aaf0584510da',
+    ('lcb', 'test5.jsonl'): '7f77571c2a6df0c2a72a3277650309f67e01e0008e18117e624633df53f81214',
+    ('lcb', 'test6.jsonl'): 'bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5',
+}
+CONNECT_TIMEOUT_SECONDS = 20
+MAX_TRANSFER_SECONDS = 1800
+MIN_SPEED_BYTES = 1024
+MIN_SPEED_SECONDS = 120
 # Independent task selection. The authors' frozen GYM registry was not released.
 LOGIC_TASKS = (
     'acre', 'aiw', 'base_conversion', 'basic_arithmetic', 'binary_alternation',
@@ -78,16 +98,50 @@ def hf_dataset_url(repo, revision, relative, endpoint=None):
     return f'{base}/datasets/{repo}/resolve/{revision}/{relative}'
 
 
-def fetch(root, dataset, relative, local=None):
+def source_cache_path(root, dataset, relative, local=None):
     repo, revision = DATASETS[dataset]
-    path = root / (local or f'{dataset}-{Path(relative).name}')
-    if not path.exists():
-        partial = path.with_suffix(path.suffix + '.part')
+    key = hashlib.sha256(f'{repo}\0{revision}\0{relative}'.encode('utf-8')).hexdigest()[:12]
+    filename = local or f'{dataset}-{Path(relative).name}'
+    return Path(root) / f'{dataset}--{revision}--{key}' / filename
+
+
+def fetch(root, dataset, relative, local=None, *, expected_sha256=None):
+    repo, revision = DATASETS[dataset]
+    expected = expected_sha256 if expected_sha256 is not None else SOURCE_SHA256.get((dataset, relative))
+    if not expected:
+        raise ValueError(f'No pinned upstream SHA-256 configured for {repo}@{revision}:{relative}')
+    path = source_cache_path(root, dataset, relative, local=local)
+    if path.exists():
+        actual = content_hash(path)
+        if actual != expected:
+            raise ValueError(
+                f'Cached source {path} SHA-256 mismatch for {repo}@{revision}:{relative}: '
+                f'got {actual}, expected {expected}. Remove the stale/corrupt cache file and retry.'
+            )
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(f'.{path.name}.{os.getpid()}.part')
         url = hf_dataset_url(repo, revision, relative)
-        subprocess.run(['curl', '--fail', '--location', '--silent', '--show-error', '--retry', '4',
-                        '--retry-all-errors', '--connect-timeout', '20', '-o', str(partial), url], check=True)
-        partial.rename(path)
-    return path, {'repo': repo, 'revision': revision, 'path': relative, 'sha256': content_hash(path)}
+        try:
+            subprocess.run(
+                ['curl', '--fail', '--location', '--silent', '--show-error', '--retry', '4',
+                 '--retry-all-errors', '--connect-timeout', str(CONNECT_TIMEOUT_SECONDS),
+                 '--max-time', str(MAX_TRANSFER_SECONDS),
+                 '--speed-limit', str(MIN_SPEED_BYTES), '--speed-time', str(MIN_SPEED_SECONDS),
+                 '-o', str(partial), url],
+                check=True,
+            )
+            actual = content_hash(partial)
+            if actual != expected:
+                raise ValueError(
+                    f'Downloaded source {repo}@{revision}:{relative} SHA-256 mismatch: '
+                    f'got {actual}, expected {expected}.'
+                )
+            os.replace(partial, path)
+        finally:
+            if partial.exists():
+                partial.unlink()
+    return path, {'repo': repo, 'revision': revision, 'path': relative, 'sha256': expected}
 
 
 def get_sources(root):

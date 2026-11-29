@@ -214,12 +214,22 @@ def test_evalplus_summarize_first_fail_second_pass_and_plus_requires_base():
 
 def test_score_code_local_v3_incremental_reuse_and_conflict_rejection(tmp_path, monkeypatch):
     from scripts import score_code_local_v3 as scorer
+    from src.evaluation import benchmark_inputs
 
     fake_root = tmp_path / 'repo'
     official_mbpp = fake_root / 'data/code_benchmarks/official/MbppPlus-v0.2.0.jsonl'
     official_mbpp.parent.mkdir(parents=True)
     official_mbpp.write_text('{"task_id": "Mbpp/1"}\n{"task_id": "Mbpp/2"}\n', encoding='utf-8')
+    fake_code_dev = fake_root / scorer.CODE_DEV
+    fake_code_dev.parent.mkdir(parents=True, exist_ok=True)
+    fake_code_dev.write_text('{"sample_id": "c1", "interface": "function"}\n', encoding='utf-8')
+    fake_registry = fake_root / scorer.REGISTRY
+    fake_registry.parent.mkdir(parents=True, exist_ok=True)
+    fake_registry.write_text('{"c1": {"type": "exact", "status": "reviewed"}}\n', encoding='utf-8')
     monkeypatch.setattr(scorer, 'ROOT', fake_root)
+    patched_official = copy.deepcopy(benchmark_inputs.OFFICIAL_CODE)
+    patched_official['mbppplus']['sha256'] = scorer.file_sha256(official_mbpp)
+    monkeypatch.setattr(benchmark_inputs, 'OFFICIAL_CODE', patched_official)
 
     cand_dir = tmp_path / 'model_a'
     cand_dir.mkdir()

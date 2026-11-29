@@ -178,6 +178,28 @@ def resolve_python(args: argparse.Namespace, device: str) -> Path:
     return py
 
 
+def resolve_manifest_path(manifest: Path) -> Path:
+    return manifest if manifest.is_absolute() else (ROOT / manifest)
+
+
+def prepare_auto_cmd(python_exe: Path, manifest: Path) -> list[str]:
+    resolved = resolve_manifest_path(manifest)
+    if resolved.name != "manifest.json":
+        raise SystemExit(
+            f"--mode prepare expects --manifest to end with 'manifest.json' (got {manifest}). "
+            "Pass `--manifest <release_dir>/manifest.json` or call "
+            "`python -m scripts.prepare_latent_mopd_three auto --output <release_dir>` directly."
+        )
+    cmd = [str(python_exe), "-m", "scripts.prepare_latent_mopd_three", "auto"]
+    if resolved.resolve() != DEFAULT_MANIFEST.resolve():
+        release_dir = resolved.parent
+        if release_dir.parent == release_dir:
+            raise SystemExit(f"Invalid --manifest directory for --mode prepare: {manifest}")
+        candidate_dir = release_dir.with_name(release_dir.name + "_candidate")
+        cmd.extend(["--candidate", str(candidate_dir), "--output", str(release_dir)])
+    return cmd
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="One-command setup, verification, and training launcher.")
     parser.add_argument(
@@ -255,18 +277,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "prepare":
+        auto_cmd = prepare_auto_cmd(py, args.manifest)
         check_prepare_deps(py)
         run_cmd([str(py), "-m", "src.training.latent_mopd_three", "audit"])
         run_cmd([str(py), "-m", "scripts.restore_official_benchmarks"])
-        run_cmd([str(py), "-m", "scripts.prepare_latent_mopd_three", "auto"])
+        run_cmd(auto_cmd)
         return 0
 
     if args.mode == "smoke":
-        if not args.manifest.is_file():
-            raise SystemExit(f"Release manifest not found: {args.manifest}. Run --mode prepare first.")
+        manifest = resolve_manifest_path(args.manifest)
+        if not manifest.is_file():
+            raise SystemExit(f"Release manifest not found: {manifest}. Run --mode prepare first.")
         run_cmd([
             str(py), "-m", "src.training.latent_mopd_three", "latent",
-            "--manifest", str(args.manifest),
+            "--manifest", str(manifest),
             "--output-root", str(ROOT / "runs" / "smoke"),
             "--steps", "6",
             "--prompts", "1",
@@ -277,11 +301,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "train":
-        if not args.manifest.is_file():
-            raise SystemExit(f"Release manifest not found: {args.manifest}. Run --mode prepare first.")
+        manifest = resolve_manifest_path(args.manifest)
+        if not manifest.is_file():
+            raise SystemExit(f"Release manifest not found: {manifest}. Run --mode prepare first.")
         run_cmd([
             str(py), "-m", "src.training.latent_mopd_three", "latent",
-            "--manifest", str(args.manifest),
+            "--manifest", str(manifest),
             "--output-root", str(args.output_root),
             "--steps", str(args.steps),
         ])

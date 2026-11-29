@@ -1,6 +1,6 @@
 # From Public Sources to Single-GPU Three-Teacher Training
 
-This guide covers end-to-end training with the pinned 1.5B student and Math/Code/Logic teachers on **one BF16-capable CUDA GPU**. The full 16K run was verified on a single 96 GB GPU; smaller GPUs can reduce `--rollout-batch` or `--max-new-tokens`.
+This guide covers end-to-end training with the pinned 1.5B student and Math/Code/Logic teachers on **one BF16-capable CUDA GPU**. The full 16K run was verified on a single 96 GB GPU. Note on smaller GPUs: lowering `--rollout-batch` only directly reduces generation-phase concurrency (all four 1.5B models, FP32 student master weights, AdamW states, and `PACK_TOKENS=24576` / 16-response logical worker training packing remain), while lowering `--max-new-tokens` changes the experimental token budget; exact lower-VRAM ceilings remain unverified.
 
 ## 1. Set Up the CUDA Environment
 
@@ -31,6 +31,8 @@ python scripts/quickstart.py --mode prepare
 
 ### Option B: Strict Two-Step Review & Approval
 
+> **Virtualenv note**: `scripts/quickstart.py` installs packages into `.venv` without activating your shell. Before running direct `python -m ...` commands below, activate `.venv` (`source .venv/bin/activate` on Linux/WSL/macOS, or `.venv\Scripts\activate` on Windows) or invoke `.venv/bin/python -m ...`.
+
 ```bash
 python -m src.training.latent_mopd_three audit
 python -m scripts.restore_official_benchmarks
@@ -42,11 +44,14 @@ python -m scripts.prepare_latent_mopd_three approve \
   --candidate-sha256 "$CAND_SHA" --approver "<your-name>" --note "Reviewed candidate manifest"
 ```
 
-The finalized release lives at `runs/latent_mopd_three/release/manifest.json` (5,952 deduplicated prompts per domain).
+The finalized release lives at `runs/latent_mopd_three/release/manifest.json` (candidate pool of 5,952 deduplicated prompts per domain; the 62-step formal run consumes 1,984 prompts / 7,936 rollouts).
+
+- **Source verification vs. release rebuilds**: Source downloads bind local caches to `(repo, revision, path)` and enforce pinned upstream SHA-256 digests on both download and cache reuse, with connect and total transfer timeouts. Sealed releases are byte-verified against `manifest.json`; rebuilding from public sources follows the same pinned rules, though because some `reasoning-gym` generators can depend on Python hash ordering, cross-process/cross-platform byte-identical logic release rebuilds require separate verification.
+- **Deduplication scope**: Logic training prompts use disjoint seeds (`train`/`dev`/`test`) plus normalized exact-text deduplication against logic holdouts; Math and Code additionally run near-duplicate screening (`ProtectedIndex`) against pinned benchmark sets, scoped to this project's visible training inputs.
 
 ## 3. Smoke Run, Formal 62-Step Training & Resume
 
-All pinned model weights download and verify automatically from Hugging Face (no private mirror required).
+All pinned model weights download and verify automatically from Hugging Face (no private mirror required). When local weight caches are complete, `stage_weights()` reuses verified local weight bytes without re-downloading, but it currently still queries Hugging Face model metadata (`HfApi().model_info`) on startup (and on each segment re-entry during derived continuation); fully offline resume remains unverified.
 
 ```bash
 # 6-step GPU smoke test (covers pure latent steps 1-3 + mixed steps 4-6)

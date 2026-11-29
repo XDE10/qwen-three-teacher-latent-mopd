@@ -6,9 +6,11 @@ Python/platform/GPU/CUDA strings and the full dependency list.
 """
 import importlib.metadata
 import json
+import os
 import platform
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from src.training.runtime_v2 import REQUIRED, file_identity, read, sha, write
@@ -106,29 +108,104 @@ def validate_checkpoint(path, identity):
     return check_identity(read(path / 'run_identity.json'), identity)
 
 
+def _read_physical_lines(path):
+    with Path(path).open(encoding='utf-8') as stream:
+        return [line for line in stream if line.strip()]
+
+
+def _write_jsonl_atomic(path, rows):
+    path = Path(path)
+    tmp = path.with_name(f'.{path.name}.{time.time_ns()}.{uuid.uuid4().hex[:8]}.tmp')
+    try:
+        tmp.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows), encoding='utf-8')
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _partition_metrics_history(log, resume_step):
+    """Validate contiguous metrics history 1..resume_step and isolate any later/truncated tail."""
+    if not log.exists():
+        return [], False
+    raw_lines = _read_physical_lines(log)
+    if not raw_lines:
+        return [], False
+    prefix = []
+    for idx, line in enumerate(raw_lines, 1):
+        if len(prefix) == resume_step:
+            return prefix, True
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise ValueError(
+                f'Corrupted metrics.jsonl at line {idx} within resumed prefix 1..{resume_step}: {error}'
+            ) from error
+        step = row.get('step') if isinstance(row, dict) else None
+        expected = len(prefix) + 1
+        if not isinstance(step, int) or isinstance(step, bool) or step != expected:
+            raise ValueError(
+                f'Non-contiguous metrics.jsonl at line {idx}: expected step {expected} '
+                f'within resumed prefix 1..{resume_step}, got {step!r}'
+            )
+        prefix.append(row)
+    if len(prefix) != resume_step:
+        raise ValueError(
+            f'Incomplete metrics.jsonl history: found steps 1..{len(prefix)}, '
+            f'expected contiguous 1..{resume_step}'
+        )
+    return prefix, False
+
+
+def _partition_phase_history(phase_log, resume_step):
+    """Keep valid phase_metrics.jsonl events <= resume_step; flag any later/corrupt tail."""
+    if not phase_log.exists():
+        return [], False
+    raw_lines = _read_physical_lines(phase_log)
+    if not raw_lines:
+        return [], False
+    kept = []
+    for line in raw_lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            return kept, True
+        step = row.get('step') if isinstance(row, dict) else None
+        if not isinstance(step, int) or isinstance(step, bool) or step > resume_step:
+            return kept, True
+        kept.append(row)
+    return kept, False
+
+
 def prepare_output(out, identity, resume_step=None, policy='reject'):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     identity_path = out / 'run_identity.json'
     warnings = check_identity(read(identity_path), identity) if identity_path.exists() else []
-    checkpoints = list(out.glob('checkpoint-*'))
+    checkpoints = [p for p in out.glob('checkpoint-*') if p.name.removeprefix('checkpoint-').isdigit()]
     log = out / 'metrics.jsonl'
-    rows = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines() if line.strip()] if log.exists() else []
-    if resume_step is None and (checkpoints or rows):
-        raise ValueError('Existing run requires explicit resume or new output')
-    if resume_step is not None:
+    phase_log = out / 'phase_metrics.jsonl'
+    if resume_step is None:
+        has_log_lines = bool(_read_physical_lines(log)) if log.exists() else False
+        if checkpoints or has_log_lines:
+            raise ValueError('Existing run requires explicit resume or new output')
+    else:
         later = [p for p in checkpoints if int(p.name.split('-')[-1]) > resume_step]
-        later_rows = [r for r in rows if r['step'] > resume_step]
-        if later or later_rows:
+        prefix_rows, has_later_metrics = _partition_metrics_history(log, resume_step)
+        phase_prefix_rows, has_later_phase = _partition_phase_history(phase_log, resume_step)
+        if later or has_later_metrics or has_later_phase:
             if policy != 'archive_future_v2':
                 raise ValueError('Later checkpoints/log steps require archive_future_v2')
-            archive = out / ('resume_archive_' + str(time.time_ns()))
+            archive = out / f'resume_archive_{time.time_ns()}_{uuid.uuid4().hex[:8]}'
             archive.mkdir()
             for p in later:
                 p.rename(archive / p.name)
-            if log.exists():
+            if log.exists() and (later or has_later_metrics):
                 log.rename(archive / log.name)
-            log.write_text(''.join(json.dumps(r) + '\n' for r in rows if r['step'] <= resume_step), encoding='utf-8')
+                _write_jsonl_atomic(log, prefix_rows)
+            if phase_log.exists() and (later or has_later_phase):
+                phase_log.rename(archive / phase_log.name)
+                _write_jsonl_atomic(phase_log, phase_prefix_rows)
     if warnings:
         write(out / ('resume_soft_differences_' + str(time.time_ns()) + '.json'),
               {'differing_soft_fields': warnings, 'policy': 'warn_only'})

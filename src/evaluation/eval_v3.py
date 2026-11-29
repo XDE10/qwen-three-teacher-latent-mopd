@@ -19,6 +19,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from src.evaluation.benchmark_inputs import read_jsonl
 from src.evaluation.math_verifier import check as conservative_check
 
 EVALPLUS_INSTRUCTION = ('Please provide a self-contained Python script that solves the following problem '
@@ -48,14 +49,13 @@ def sha_bytes(data):
 def suite_rows(name, release_manifest):
     kind, location = SUITES[name]
     path = Path(release_manifest).parent / location.split(':', 1)[1] if location.startswith('release:') else Path(location)
-    rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+    rows = read_jsonl(path)
     ids = [r.get('sample_id', r.get('task_id')) for r in rows]
     if len(set(ids)) != len(ids):
         raise ValueError('Duplicate evaluation IDs in ' + name)
     sidecar = path.parent / ANSWER_SIDECAR
     if name == 'train_math' and sidecar.exists():
-        answers = {r['sample_id']: r['reference_answer'] for r in
-                   (json.loads(line) for line in sidecar.read_text(encoding='utf-8').splitlines() if line.strip())}
+        answers = {r['sample_id']: r['reference_answer'] for r in read_jsonl(sidecar)}
         rows = [{**r, 'reference_answer': answers[r['sample_id']]} for r in rows]
     return kind, path, rows
 

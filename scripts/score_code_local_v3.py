@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from src.data.code_sandbox_v2 import DEFAULT_IMAGE
+from src.evaluation.benchmark_inputs import read_jsonl, verify_official_code_benchmark
 from src.evaluation.evalplus_v2 import SCORING_PROTOCOL_VERSION, summarize_eval_results
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -161,21 +162,33 @@ def commit_suite_artifacts(out_dir, suite, staged_cand_dir, staged_suite_dir, sc
 
 
 def suite_expected_identity(suite, candidate_path, *, code_image, evalplus_image, samples_per_task, root=None):
-    base_root = ROOT if root is None else root
+    base_root = Path(ROOT if root is None else root)
     cand_sha = file_sha256(candidate_path)
     if suite == 'code_dev':
+        code_dev_path = base_root / CODE_DEV
+        registry_path = base_root / REGISTRY
+        if not code_dev_path.is_file():
+            raise ScoreError(f'Missing required code_dev dataset: {code_dev_path}')
+        if not registry_path.is_file():
+            raise ScoreError(f'Missing required comparator registry: {registry_path}')
         return {
             'scoring_protocol_version': CODE_DEV_PROTOCOL_VERSION,
             'candidate_sha256': cand_sha,
+            'dataset_sha256': file_sha256(code_dev_path),
+            'registry_sha256': file_sha256(registry_path),
             'image_id': code_image or DEFAULT_IMAGE,
         }
-    _, official_rel = OFFICIAL[suite]
-    official_path = Path(base_root) / official_rel
+    try:
+        _, dataset_sha = verify_official_code_benchmark(suite, root=base_root)
+    except FileNotFoundError:
+        dataset_sha = None
+    except ValueError as error:
+        raise ScoreError(str(error)) from error
     return {
         'scoring_protocol_version': EVALPLUS_PROTOCOL_VERSION,
         'candidate_sha256': cand_sha,
         'samples_per_task': samples_per_task,
-        'dataset_sha256': file_sha256(official_path) if official_path.is_file() else None,
+        'dataset_sha256': dataset_sha,
         'image_id': evalplus_image,
     }
 
@@ -254,11 +267,7 @@ def score_code_dev(candidates, out, image):
     report = json.loads(report_path.read_text(encoding='utf-8'))
     if 'results' not in report:
         return {'status': report.get('status'), 'category': report.get('category'), 'error': report.get('error')}
-    rows = {
-        json.loads(line)['sample_id']: json.loads(line)
-        for line in (ROOT / CODE_DEV).read_text(encoding='utf-8').splitlines()
-        if line.strip()
-    }
+    rows = {row['sample_id']: row for row in read_jsonl(ROOT / CODE_DEV)}
     statuses, by_interface = {}, {}
     for item in report['results']:
         statuses[item['status']] = statuses.get(item['status'], 0) + 1
@@ -287,10 +296,13 @@ def score_code_dev(candidates, out, image):
 
 def score_evalplus(suite, candidates, out, image, samples_per_task=1, root=None):
     base_root = ROOT if root is None else root
-    dataset, official = OFFICIAL[suite]
-    official_path = Path(base_root) / official
-    if not official_path.is_file():
-        return {'status': 'skipped', 'reason': f'{official} missing; run python -m scripts.restore_official_benchmarks'}
+    dataset, _ = OFFICIAL[suite]
+    try:
+        official_path, _ = verify_official_code_benchmark(suite, root=base_root)
+    except FileNotFoundError as error:
+        return {'status': 'skipped', 'reason': str(error)}
+    except ValueError as error:
+        return {'status': 'failed', 'error': str(error)}
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -327,11 +339,7 @@ def score_evalplus(suite, candidates, out, image, samples_per_task=1, root=None)
     found = sorted(out.glob('*eval_results.json'))
     if found:
         evaluated = json.loads(found[0].read_text(encoding='utf-8')).get('eval')
-        expected_task_ids = [
-            json.loads(line)['task_id']
-            for line in official_path.read_text(encoding='utf-8').splitlines()
-            if line.strip()
-        ]
+        expected_task_ids = [row['task_id'] for row in read_jsonl(official_path)]
         try:
             agg = summarize_eval_results(evaluated, expected_task_ids, samples_per_task=samples_per_task)
         except ValueError as error:

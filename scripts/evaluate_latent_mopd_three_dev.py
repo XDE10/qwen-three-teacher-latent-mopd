@@ -1,6 +1,7 @@
 """Generate matched math/code/logic dev evaluations for three-teacher Latent-MOPD."""
 
 import argparse
+import hashlib
 import json
 from functools import lru_cache
 from pathlib import Path
@@ -75,9 +76,16 @@ def main():
         raise FileExistsError(args.output_dir)
     tokenizer, _, _ = tokenizer_audit(args.assets)
     contract = load_contract()
+    contract_sha = hashlib.sha256(
+        json.dumps(contract, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()
     prompts = {name: [render_prefix(tokenizer, row['prompt']) if kind == 'logic'
                       else render(tokenizer, kind, row, contract) for row in rows]
                for name, (kind, _, rows) in loaded.items()}
+    prompt_digests = {
+        name: hashlib.sha256(json.dumps(token_lists, separators=(',', ':')).encode('utf-8')).hexdigest()
+        for name, token_lists in prompts.items()
+    }
     args.model = str(args.checkpoint / 'student') if args.checkpoint else STUDENT['model']
     args.revision = None if args.checkpoint else STUDENT['revision']
     args.adapter = None
@@ -85,6 +93,7 @@ def main():
     results, engine = hf_generate(args, prompts, budgets, SUPPORT, tokenizer.eos_token_id, tokenizer)
     identity = {'protocol': 'latent-mopd-three-dev-greedy', 'model': args.model, 'revision': args.revision,
                 'checkpoint_manifest_sha256': checkpoint_digest,
+                'prompt_contract_sha256': contract_sha,
                 'engine': engine, 'max_new_tokens': args.max_new_tokens, 'after_think': True}
     args.output_dir.mkdir(parents=True)
     for name, (kind, path, rows) in loaded.items():
@@ -98,7 +107,12 @@ def main():
             elif kind == 'logic':
                 record['verifier_score'] = grade_logic(row, final)
             records.append(record)
-        summary = {**identity, **summarize(kind, records), 'source_sha256': sha(path)}
+        summary = {
+            **identity,
+            **summarize(kind, records),
+            'source_sha256': sha(path),
+            'rendered_prompts_sha256': prompt_digests[name],
+        }
         if kind == 'code':
             write_rows(args.output_dir / 'code_dev.candidates.jsonl',
                        ({'sample_id': r['id'], 'text': r['final']} for r in records))

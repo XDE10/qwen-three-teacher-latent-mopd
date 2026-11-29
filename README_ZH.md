@@ -66,7 +66,7 @@ make test   # 运行完整 CPU 回归测试 + 编译检查 + 防硬编码检查
 
 ## 完整单卡 GPU 复现流程
 
-正式训练需要**一张支持 BF16 的 CUDA GPU**（完整 16K 正式配置在单张 96 GB 显存 GPU 上四模型常驻实测；显存更小的卡可调低 `--rollout-batch` 或 `--max-new-tokens`）。所有权重与公开数据集均直接从锁定的 Hugging Face / GitHub Releases 下载，无任何私有路径硬编码。
+正式训练需要**一张支持 BF16 的 CUDA GPU**（完整 16K 正式配置在单张 96 GB 显存 GPU 上四模型常驻实测；调低 `--rollout-batch` 仅直接降低 rollout 生成阶段并发，四模型常驻、FP32 学生参数、AdamW 状态以及 `PACK_TOKENS=24576` / 16 响应训练微批边界仍保持不变，调低 `--max-new-tokens` 则会改变实验预算，更低显存上限尚未实测验证）。所有权重与公开数据集均直接从锁定的 Hugging Face / GitHub Releases 下载并校验摘要，无任何私有路径硬编码（本地权重缓存齐全时 `stage_weights()` 会直接复用本地字节，但当前仍会先向 Hugging Face 请求元数据核验，纯离线续训尚待验证）。
 
 ### 1. 安装 CUDA 环境
 
@@ -112,6 +112,8 @@ python scripts/quickstart.py --mode train
 
 ### 4. 三域开发集评测与 Docker 沙箱代码评分
 
+> **虚拟环境提示**：`scripts/quickstart.py` 会将依赖安装到 `.venv`，但不会替当前 shell 激活它。切换到下方直接执行 `python -m ...` 命令前，请先激活 `.venv`（Linux/WSL/macOS 执行 `source .venv/bin/activate`，Windows 执行 `.venv\Scripts\activate`），或直接调用 `.venv/bin/python -m ...`（若使用了 `--use-current-python` 可跳过）。
+
 ```bash
 # GPU 生成三域开发集候选（省略 --checkpoint 可测 Base R1）
 python -m scripts.evaluate_latent_mopd_three_dev \
@@ -132,9 +134,9 @@ python -m scripts.score_code_local_v3 runs/dev/step62 \
 
 ## 核心实验成绩（70 步九项最终基准评测）
 
-在 60、70、80 步三域配对开发集筛选中，**70 步**在完整 256 题 `math_dev` 上相对 60 步取得统计显著的 **+5.08 pp** 净提升（McNemar exact $p = 0.0410$）且三域截断更少，因此选定 **70 步**执行九项终评。
+三域去重候选池规模为 `5,952 × 3`，其中 62 步正式训练实际消耗 **1,984 道 prompt / 7,936 条 rollout**（至 70 步共消耗 **2,240 道 prompt / 8,960 条 rollout**）。在 60、70、80 步三域配对开发集选型中：32 题/域小筛上 60 步与 70 步持平（`72.92%` vs. `72.92%`，70 步截断更少）；扩样至 256 题 `math_dev` 后 **70 步**相对 60 步净增 **+5.08 pp**（本次数学开发集配对选型结果，McNemar exact $p = 0.0410$），而 `code_dev` 与 `logic_dev` 配对 95% 区间均跨零，综合选定 **70 步**执行九项终评。
 
-下表对比**论文公开参考值**（[Table 1](https://arxiv.org/html/2610.02381v1#S4.T1)）与本地 **70 步**表现；原始分与使用同一份校验权重的改提示重测分分别透明列示：
+下表对比**论文公开参考值**（[Table 1](https://arxiv.org/html/2610.02381v1#S4.T1)，论文主表汇报最终 **62 步**）与本地开发集选出的 **70 步**表现；原始分与使用同一份校验权重的改提示重测分分别透明列示。MBPP/MBPP+ 的 `378×2` 为**每题两次生成估计 pass@1**，MuSR 重测分（`51.07%`，`383/750`）仅重跑了 **250 道物品追踪题**，另 500 道沿用原输出。
 
 | 领域 | 基准测试 | 论文 Base | 论文 62 步 | 本地 70 步（原始分） | 本地 70 步（改提示重测） |
 | :--- | :--- | ---: | ---: | ---: | ---: |

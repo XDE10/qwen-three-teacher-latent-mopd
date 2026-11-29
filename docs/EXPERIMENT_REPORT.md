@@ -28,22 +28,23 @@ flowchart LR
 
 ### 2.2 Top-16 Candidate Advantage & Last-3 Latent Alignment
 
-Implemented in `src/losses/latent_opd.py`:
+Core math helpers live in `src/losses/latent_opd.py`, while the training loop executes the chunked scoring and objective path in `score()`, `objective()`, and `update()` inside `src/training/latent_mopd_three.py`:
 
-1. **Full-Support Log-Probabilities** (chunked by `LOGIT_ROWS = 256` rows in `fp32` on shifted prediction positions only):
+1. **Full-Support Log-Probabilities** (LM head linear projection executes inside BF16 CUDA autocast, then logits are cast via `.float()` to FP32 in chunks of `LOGIT_ROWS = 256` shifted prediction positions for `[:151665]` slicing, Top-16 selection, and `logsumexp`):
    $$\log p_S(v \mid x, y_{<i}) = z_S^{(i)}[v] - \operatorname{logsumexp}_{u < 151665} z_S^{(i)}[u], \qquad \log p_T(v \mid x, y_{<i}) = z_T^{(i)}[v] - \operatorname{logsumexp}_{u < 151665} z_T^{(i)}[u]$$
-2. **Top-16 Candidate Reward & Uncentered Step-Std Scaling**:
+2. **Top-16 Candidate Reward & Uncentered Step-Std Scaling** ($\sigma_{\text{step}}$ is computed across the **entire step** via `reward_scale()`, whereas $N_{\text{tok}}$ below is the count of valid shifted prediction positions in the **current packed microbatch**, accumulated across microbatches weighted by `len(microbatch_responses) / len(step_responses)`):
    $$r_{i,k} = \operatorname{softmax}_{u \in \mathcal{C}_i}(z_S^{(i)}[u])[v_k] \cdot \big(\log p_T(v_k) - \log p_S(v_k)\big), \quad \mathcal{C}_i = \operatorname{TopK}_{16}(z_S^{(i)})$$
    $$\sigma_{\text{step}} = \max\!\big(\operatorname{std}_{\text{ddof}=1}(\{r_{i,k}\}),\; 10^{-6}\big), \qquad A_{i,k} = \frac{r_{i,k}}{\sigma_{\text{step}}}$$
    $$\mathcal{L}_{\text{token}} = -\frac{1}{N_{\text{tok}}} \sum_{i=1}^{N_{\text{tok}}} \sum_{k=1}^{16} \operatorname{stopgrad}(A_{i,k}) \cdot \log p_S(v_k \mid x, y_{<i})$$
-3. **Last-3 Hidden-State Alignment**:
+3. **Last-3 Hidden-State Alignment** ($N_{\text{tok}}$ is likewise the current microbatch's valid shifted positions, weighted across microbatches by response fraction):
    $$\mathcal{L}_{\text{latent}} = \frac{1}{N_{\text{tok}}} \sum_{i=1}^{N_{\text{tok}}} \frac{1}{3D} \sum_{\ell \in \{26,27,28\}} \left\| \frac{h_S^{(\ell,i)}}{\|h_S^{(\ell,i)}\|_2} - \operatorname{stopgrad}\!\left(\frac{h_T^{(\ell,i)}}{\|h_T^{(\ell,i)}\|_2}\right) \right\|_2^2$$
 4. **Per-Teacher Linear Crossfade** (domain round-robin `math -> code -> logic`, teacher-local completed update count $u_d$):
    $$w_{\text{token}}(u_d) = \min\!\left(1.0,\; \frac{u_d}{10}\right), \qquad w_{\text{latent}}(u_d) = \max\!\left(0.0,\; 1.0 - \frac{u_d}{10}\right)$$
    - Global steps `1–3`: pure latent alignment ($w_{\text{latent}}=1.0, w_{\text{token}}=0.0$).
    - Global steps `4–30`: linear crossfade.
    - Global steps `31+`: pure Top-16 token objective ($w_{\text{token}}=1.0, w_{\text{latent}}=0.0$).
-5. **Single-GPU Precision, Hidden-State Extraction & Gradient Accumulation**: The trainable student holds **FP32 master parameters** with **BF16 CUDA autocast** during rollout/scoring/backward, while the three frozen teachers load directly in **BF16**. For latent supervision (`rep_weight > 0`), Qwen2 forward requests `output_hidden_states=True` and slices the final 3 states (ending at the pre-LM-head RMSNorm output). Each step generates 32 prompts × 4 responses = 128 responses, packs them within 16-response logical worker boundaries under `PACK_TOKENS = 24576`, weights microbatches by response fraction, and executes one fused AdamW update (`lr = 1e-5`).
+   - *Scale note*: Because each hidden state is L2-normalized before width-averaged MSE, squared distance between unit vectors is bounded by $4$, so at $D = 1536$ per-position $\mathcal{L}_{\text{latent}}$ is bounded by $4 / 1536 \approx 0.00260$, whereas $\mathcal{L}_{\text{token}}$ operates on a different scale with step-std advantage normalization. Thus `0.5 / 0.5` reflects explicit schedule coefficients rather than equal gradient-norm contribution; quantifying relative gradient contributions requires dedicated gradient-norm diagnostics.
+5. **Single-GPU Precision, Hidden-State Extraction & Gradient Accumulation**: The trainable student holds **FP32 master parameters** with **BF16 CUDA autocast** during rollout/scoring/backward (including the LM head projection, before `.float()` FP32 logit scoring), while the three frozen teachers load directly in **BF16**. For latent supervision (`rep_weight > 0`), Qwen2 forward requests `output_hidden_states=True` and slices the final 3 states (ending at the pre-LM-head RMSNorm output). Each step generates 32 prompts × 4 responses = 128 responses (1,984 prompts / 7,936 rollouts across the 62-step formal run; 2,240 prompts / 8,960 rollouts through Step 70), packs them within 16-response logical worker boundaries under `PACK_TOKENS = 24576`, weights microbatches by response fraction, and executes one fused AdamW update (`lr = 1e-5`).
 
 ---
 
@@ -59,6 +60,9 @@ Implemented in `src/losses/latent_opd.py`:
 | Code Pool | `nvidia/OpenCodeReasoning` | `20a1ca19c0d050fe9057fc08339d6b370ec1c67a` |
 | Logic Pool | `reasoning-gym` | `0.1.19` (38 tasks; seeds `test=4242`, `dev=42430021`, `train=42440021`) |
 | Decontamination Sets | `aime24`, `aime25`, `minervamath`, `code_generation_lite`, `MATH-500`, v5 `dev`, EvalPlus | Pinned revisions & SHA-256 digests |
+
+- **Source pinning, release rebuilds, and deduplication scope**: `scripts/prepare_latent_mopd_three.py` binds local caches to `(repo, revision, path)` and enforces pinned upstream SHA-256 digests on both download and cache reuse. Sealed releases are byte-verified against their manifests; rebuilding a fresh release follows the same public rules, though because some `reasoning-gym` generators can depend on Python hash ordering (which is why logic evaluation grades sealed questions and metadata rather than re-indexing), cross-process/cross-platform byte-identical logic release rebuilds require separate verification. Deduplication uses disjoint seeds plus normalized exact-text filtering for logic and adds near-duplicate screening (`ProtectedIndex`) for math and code, scoped to this project's visible training inputs.
+- **Public dev formatting contract**: `scripts/evaluate_latent_mopd_three_dev.py` loads `math_dev`/`code_dev` from the pinned v5 dev release with v3 prompt rendering and `logic_dev` from the current release with training `render_prefix()`, and passes only the substring after the first `</think>` tag to each grader (responses lacking `</think>` pass an empty string). Public dev scores therefore reflect this formatting protocol, and each dev summary records `source_sha256`, `prompt_contract_sha256`, and `rendered_prompts_sha256`.
 
 ---
 

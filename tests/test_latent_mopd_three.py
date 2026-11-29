@@ -261,6 +261,8 @@ def test_latent_mopd_three_dev_rejects_corrupt_shard_before_generation(tmp_path,
     assert calls == [str(checkpoint / 'student')]
     summary = json.loads((tmp_path / 'verified_eval/code_dev.summary.json').read_text())
     assert summary['checkpoint_manifest_sha256'] == digest
+    assert len(summary['prompt_contract_sha256']) == 64
+    assert len(summary['rendered_prompts_sha256']) == 64
 
     index = json.loads((checkpoint / 'student/model.safetensors.index.json').read_text())
     shard = next(iter(index['weight_map'].values()))

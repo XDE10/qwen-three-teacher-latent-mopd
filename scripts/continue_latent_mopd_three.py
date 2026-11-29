@@ -44,6 +44,10 @@ def make_plan(manifest, target=DEFAULT_TARGET, prompts_per_step=DEFAULT_PROMPTS_
     if not doc.get('approval', {}).get('approver'):
         raise ValueError('No approval record found in parent release manifest')
     prior_path = manifest.with_name('schedule.jsonl')
+    schedule_meta = doc.get('files', {}).get('schedule.jsonl')
+    expected_schedule_sha = schedule_meta['sha256'] if isinstance(schedule_meta, dict) else schedule_meta
+    if not expected_schedule_sha or sha(prior_path) != expected_schedule_sha:
+        raise ValueError('Schedule digest mismatch')
     prior_rows = read_rows(prior_path)
     base_steps = len(prior_rows)
     if target < base_steps:
@@ -115,6 +119,72 @@ def parse_pin_steps(values):
                 raise ValueError(f'Invalid pin step {token!r}; expected positive integer')
             parsed.add(int(token))
     return tuple(sorted(parsed))
+
+
+def validate_parent_history_prefix(parent_history, plan, parent_step):
+    """Validate contiguous parent metrics 1..parent_step even when parent ran past parent_step."""
+    prefix = []
+    with Path(parent_history).open(encoding='utf-8') as stream:
+        for line_no, raw in enumerate(stream, 1):
+            if not raw.strip():
+                continue
+            if len(prefix) == parent_step:
+                break
+            try:
+                row = json.loads(raw)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f'Corrupted parent metrics.jsonl at line {line_no} within prefix 1..{parent_step}: {error}'
+                ) from error
+            step = row.get('step') if isinstance(row, dict) else None
+            expected = len(prefix) + 1
+            if not isinstance(step, int) or isinstance(step, bool) or step != expected:
+                raise ValueError(
+                    f'Parent history does not match contiguous steps 1..{parent_step} '
+                    f'(line {line_no}: expected {expected}, got {step!r})'
+                )
+            prefix.append(row)
+    if len(prefix) != parent_step:
+        raise ValueError(
+            f'Parent history does not cover completed parent step {parent_step} '
+            f'(found steps 1..{len(prefix)})'
+        )
+    for row, planned in zip(prefix, plan[:parent_step], strict=True):
+        if row['domain'] != planned['domain'] or row['sample_ids'] != planned['sample_ids'] or row['optimizer_updates'] != 1:
+            raise ValueError('Parent history differs from the approved schedule')
+    return prefix
+
+
+def copy_parent_telemetry_prefix(parent_dir, output_dir, prefix_rows, parent_step):
+    """Copy strictly 1..parent_step metrics and <= parent_step phase_metrics into the child run."""
+    parent_dir = Path(parent_dir)
+    output_dir = Path(output_dir)
+    metrics_dst = output_dir / 'metrics.jsonl'
+    if not metrics_dst.exists():
+        metrics_dst.write_text(
+            ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in prefix_rows),
+            encoding='utf-8',
+        )
+    phase_src = parent_dir / 'phase_metrics.jsonl'
+    phase_dst = output_dir / 'phase_metrics.jsonl'
+    if not phase_dst.exists() and phase_src.is_file():
+        kept_phase = []
+        with phase_src.open(encoding='utf-8') as stream:
+            for raw in stream:
+                if not raw.strip():
+                    continue
+                try:
+                    row = json.loads(raw)
+                except json.JSONDecodeError:
+                    break
+                step = row.get('step') if isinstance(row, dict) else None
+                if not isinstance(step, int) or isinstance(step, bool) or step > parent_step:
+                    break
+                kept_phase.append(row)
+        phase_dst.write_text(
+            ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in kept_phase),
+            encoding='utf-8',
+        )
 
 
 def segment_stops(parent_step, stop, checkpoint_every):
@@ -226,12 +296,7 @@ def main(argv=None):
         raise ValueError('Rendered extension schedule differs from the validated plan')
 
     parent_history = parent_path.parent / 'metrics.jsonl'
-    history = read_rows(parent_history)
-    if [r['step'] for r in history] != list(range(1, parent_step + 1)):
-        raise ValueError('Parent history does not match the completed parent step')
-    for row, planned in zip(history, plan[:parent_step], strict=True):
-        if row['domain'] != planned['domain'] or row['sample_ids'] != planned['sample_ids'] or row['optimizer_updates'] != 1:
-            raise ValueError('Parent history differs from the approved schedule')
+    history_prefix = validate_parent_history_prefix(parent_history, plan, parent_step)
 
     lineage = {
         'schema': 'explicit-chain-continuation-1',
@@ -244,11 +309,7 @@ def main(argv=None):
         'recipe': 'unchanged; teacher-local crossfade preserved; no optimizer or RNG reset',
     }
     output.mkdir(parents=True, exist_ok=True)
-    for name, source in [('metrics.jsonl', parent_history),
-                         ('phase_metrics.jsonl', parent_path.parent / 'phase_metrics.jsonl')]:
-        target_file = output / name
-        if not target_file.exists() and source.is_file():
-            shutil.copyfile(source, target_file)
+    copy_parent_telemetry_prefix(parent_path.parent, output, history_prefix, parent_step)
     (output / 'extension_schedule.jsonl').write_bytes(plan_bytes)
     original_latest = trainer.latest_resumable_checkpoint
 

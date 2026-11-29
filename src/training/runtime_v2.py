@@ -98,7 +98,11 @@ def prepare_output(out, identity, resume_step=None, policy='reject'):
         raise ValueError('Output identity changed')
     checkpoints = list(out.glob('checkpoint-*'))
     log = out / 'metrics.jsonl'
-    rows = [json.loads(l) for l in log.read_text(encoding='utf-8').splitlines() if l.strip()] if log.exists() else []
+    if log.exists():
+        with log.open(encoding='utf-8') as stream:
+            rows = [json.loads(l) for l in stream if l.strip()]
+    else:
+        rows = []
     if resume_step is None and (checkpoints or rows):
         raise ValueError('Existing run requires explicit resume or new output')
     if resume_step is not None:

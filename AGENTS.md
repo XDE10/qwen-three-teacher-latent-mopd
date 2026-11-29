@@ -82,6 +82,8 @@ python scripts/quickstart.py --mode prepare
 
 Outputs `runs/latent_mopd_three/release/manifest.json` (5,952 deduplicated prompts per domain for math, code, and logic).
 
+> **Virtualenv note**: `scripts/quickstart.py` installs dependencies into `.venv` without activating your shell. Before switching from `quickstart.py` to direct `python -m ...` commands below, activate `.venv` (`source .venv/bin/activate` on Linux/WSL/macOS, or `.venv\Scripts\activate` on Windows) or invoke `.venv/bin/python -m ...` (unless you passed `--use-current-python`).
+>
 > For strict audit mode instead of `auto`, run:
 > ```bash
 > python -m scripts.prepare_latent_mopd_three build
@@ -99,7 +101,7 @@ python scripts/quickstart.py --mode smoke
 python scripts/quickstart.py --mode train
 ```
 
-For smaller GPUs (< 80 GB VRAM), invoke the trainer directly with lower rollout batch / token budget:
+For smaller GPUs (< 80 GB VRAM), you can lower `--rollout-batch` (directly reduces rollout-phase concurrency only; all 4 models, FP32 student weights, AdamW states, and `PACK_TOKENS=24576` / 16-response training packing remain) or `--max-new-tokens` (changes the experimental token budget; exact lower-VRAM ceilings remain unverified):
 
 ```bash
 python -m src.training.latent_mopd_three latent \

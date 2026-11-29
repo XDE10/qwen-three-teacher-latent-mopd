@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import time
+import uuid
 
 import torch
 
@@ -24,9 +25,11 @@ class RunProgress:
         self.run_id = digest(identity['hard'])
         self.seed = identity['hard']['config']['seed']
         self.device = torch.device(device)
+        self.attempt_id = f'{os.getpid()}-{time.time_ns()}-{uuid.uuid4().hex[:8]}'
 
     def event(self, step, domain, phase, **detail):
-        row = {'step': step, 'domain': domain, 'phase': phase, 'timestamp': time.time(), **detail}
+        row = {'step': step, 'domain': domain, 'phase': phase, 'attempt_id': self.attempt_id,
+               'timestamp': time.time(), **detail}
         if self.device.type == 'cuda':
             row.update(allocated_bytes=torch.cuda.memory_allocated(self.device),
                        reserved_bytes=torch.cuda.memory_reserved(self.device))

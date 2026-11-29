@@ -264,7 +264,8 @@ def main():
         verify_digest(RELEASE / name, meta['sha256'] if isinstance(meta, dict) else meta)
 
     code_dev = RELEASE / 'project2_code_dev.jsonl'
-    rows = [json.loads(line) for line in code_dev.read_text(encoding='utf-8').splitlines() if line.strip()]
+    with code_dev.open(encoding='utf-8') as stream:
+        rows = [json.loads(line) for line in stream if line.strip()]
     registry = read_json(ROOT / 'data/evaluation/reviewed_comparators.json')
     validate_registry(rows, registry, digest(code_dev))
 

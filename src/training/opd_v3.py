@@ -157,7 +157,8 @@ def load_math_answers(c):
     path = manifest_path.parent / MATH_ANSWERS
     if sha_file(path) != expected:
         raise ValueError(MATH_ANSWERS + ' digest differs from the release manifest')
-    rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+    with path.open(encoding='utf-8') as stream:
+        rows = [json.loads(line) for line in stream if line.strip()]
     return {r['sample_id']: r['reference_answer'] for r in rows}
 
 

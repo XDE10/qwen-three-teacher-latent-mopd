@@ -66,7 +66,7 @@ Seeing **`1 passed`** confirms the real training loop, Top-16 + last-3 loss, and
 
 ## End-to-End GPU Reproduction Pipeline
 
-Training requires **one BF16-capable CUDA GPU** (the formal 16K run was executed on a single 96 GB GPU with all four 1.5B models resident; reduce `--rollout-batch` or `--max-new-tokens` for smaller GPUs). All weights and datasets download automatically from pinned Hugging Face / GitHub releases with zero hardcoded private paths.
+Training requires **one BF16-capable CUDA GPU** (the formal 16K run was executed on a single 96 GB GPU with all four 1.5B models resident; lowering `--rollout-batch` reduces rollout-phase concurrency only—all four models, FP32 student parameters, AdamW state, and `PACK_TOKENS=24576` / 16-response training packing remain, while lowering `--max-new-tokens` changes the experimental token budget; exact lower-VRAM ceilings remain unverified). All weights and datasets download automatically from pinned Hugging Face / GitHub releases with zero hardcoded private paths (`stage_weights()` reuses verified local weight bytes without re-downloading, though it currently still queries Hugging Face model metadata online).
 
 ### 1. Install CUDA Environment
 
@@ -112,6 +112,8 @@ To resume an interrupted run in the same output directory, append `--resume` to 
 
 ### 4. Dev Evaluation & Docker Sandboxed Code Scoring
 
+> **Virtualenv note**: `scripts/quickstart.py` installs dependencies into `.venv` without activating your current shell. Before running direct `python -m ...` commands below, activate `.venv` (`source .venv/bin/activate` on Linux/WSL/macOS, or `.venv\Scripts\activate` on Windows) or invoke `.venv/bin/python -m ...` (skip if you used `--use-current-python`).
+
 ```bash
 # Generate three-domain dev predictions (omit --checkpoint to evaluate Base R1)
 python -m scripts.evaluate_latent_mopd_three_dev \
@@ -132,9 +134,9 @@ Full evaluation protocols and EvalPlus Docker instructions are documented in [do
 
 ## Main Results (Step 70 Across Nine Benchmarks)
 
-Checkpoint selection used paired three-domain dev evaluations across steps **60, 70, and 80**, selecting **Step 70** (statistically significant +5.08 pp over Step 60 on full 256-item `math_dev`, McNemar exact $p = 0.0410$, with fewer truncations).
+The deduplicated candidate pool holds `5,952 × 3` prompts, of which the 62-step formal run consumes **1,984 prompts / 7,936 rollouts** (2,240 prompts / 8,960 rollouts through Step 70). Checkpoint selection compared steps **60, 70, and 80** on paired three-domain dev sets: Steps 60 and 70 tied on the 32-item/domain screen (`72.92%` vs. `72.92%`, with fewer truncations at Step 70), and expanded paired `math_dev` (256 items) selected **Step 70** (+5.08 pp over Step 60, McNemar exact $p = 0.0410$; paired 95% CIs on `code_dev` and `logic_dev` crossed zero).
 
-All scores below compare **published paper baselines** ([Table 1](https://arxiv.org/html/2610.02381v1#S4.T1)) against our **Step 70** student checkpoint. Original scores and prompt-adjusted retest scores (using the exact same verified Step 70 weights) are reported separately for full transparency.
+All scores below compare **published paper baselines** ([Table 1](https://arxiv.org/html/2610.02381v1#S4.T1), which reports final **Step 62**) against our dev-selected **Step 70** student checkpoint. Original scores and prompt-adjusted retest scores (using the exact same verified Step 70 weights) are reported separately for full transparency. MBPP/MBPP+ `378×2` scores report **pass@1 estimated from 2 samples per task**, and MuSR retest (`51.07%`, `383/750`) re-ran only the **250 object-placement items** while reusing 500 original outputs.
 
 | Domain | Benchmark | Paper Base | Paper Step 62 | Local Step 70 (Original) | Local Step 70 (Retest) |
 | :--- | :--- | ---: | ---: | ---: | ---: |

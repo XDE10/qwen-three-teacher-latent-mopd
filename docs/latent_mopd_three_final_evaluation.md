@@ -14,6 +14,7 @@ python -m scripts.evaluate_latent_mopd_three_dev \
   --output-dir runs/dev/step62
 ```
 
+- **Dev formatting & prompt contract**: `math_dev` and `code_dev` use the pinned v5 dev sets with v3 prompt rendering, while `logic_dev` uses the current release `logic_dev.jsonl` with training `render_prefix()`. All three domains extract only the substring after the first `</think>` tag (outputs without a closing `</think>` tag pass an empty string to the grader), so public dev scores reflect this formatting contract. Each `<suite>.summary.json` records `source_sha256`, `prompt_contract_sha256`, and `rendered_prompts_sha256`.
 - Math (`math_dev.summary.json`) and Logic (`logic_dev.summary.json`) are scored automatically during the run.
 - Code candidates (`code_dev.candidates.jsonl`) **must be scored inside Docker**:
 
@@ -30,7 +31,8 @@ python -m scripts.score_code_local_v3 runs/dev/step62 \
 
 - **Single-sample (`--samples-per-task 1`, default)**: one JSON object per official `task_id` (`{"task_id": "...", "text": "..."}`).
 - **Multi-sample (`--samples-per-task N`, e.g. `2` for MBPP `378x2`)**: full official task set with exactly `N` rows per `task_id` and integer `sample_index` covering `0..N-1` (`{"task_id": "...", "sample_index": 0, "text": "..."}`). Aggregates all candidates (`pass_at_1_base = base_passed / total_candidates`, `pass_at_1_plus = plus_passed / total_candidates`, where Plus requires Base pass).
-- **Per-suite safe reuse**: Each suite binds `candidate_sha256`, `image_id`, `scoring_protocol_version` (and `dataset_sha256` + `samples_per_task` for EvalPlus). Adding a new suite scores incrementally without touching previously scored suites; changing candidates or protocol without `--force` fails before overwriting any candidate copy.
+- **Official benchmark integrity**: Both `scripts/evaluate_evalplus_v2.py` and `scripts/score_code_local_v3.py` verify the local EvalPlus JSONL SHA-256 against pinned `OFFICIAL_CODE` digests before staging or running Docker; tampered benchmark files fail closed with instructions to re-run `python -m scripts.restore_official_benchmarks`.
+- **Per-suite safe reuse**: Each suite binds `candidate_sha256`, `dataset_sha256`, `image_id`, and `scoring_protocol_version` (plus `registry_sha256` for `code_dev`, and `samples_per_task` for EvalPlus). Adding a new suite scores incrementally without touching previously scored suites; changing candidates, benchmark data, comparator registry, or protocol without `--force` fails before overwriting any candidate copy.
 
 ```bash
 python -m scripts.restore_official_benchmarks

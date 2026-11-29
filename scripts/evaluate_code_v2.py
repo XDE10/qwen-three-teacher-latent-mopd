@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+from src.evaluation.benchmark_inputs import read_jsonl
 from src.evaluation.code_v2 import evaluate, provisional_registry
 from src.training.runtime_v2 import sha, write
 
@@ -17,7 +18,7 @@ def main():
     a = p.parse_args()
     out = Path(a.output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    rows = [json.loads(l) for l in Path(a.data).read_text(encoding='utf-8').splitlines() if l.strip()]
+    rows = read_jsonl(a.data)
     registry = json.loads(Path(a.registry).read_text(encoding='utf-8')) if a.registry else provisional_registry(rows)
     reviewed_v3 = any(s.get('protocol_version') == 'review-v3' for s in registry.values())
     if reviewed_v3:
@@ -33,7 +34,7 @@ def main():
     else:
         if not a.registry or not a.candidates:
             raise ValueError('Student scoring needs reviewed registry and candidates')
-        candidate_rows = [json.loads(l) for l in Path(a.candidates).read_text(encoding='utf-8').splitlines() if l.strip()]
+        candidate_rows = read_jsonl(a.candidates)
         candidates = {r['sample_id']: r['text'] for r in candidate_rows}
         if len(candidates) != len(candidate_rows) or set(candidates) != {r['sample_id'] for r in rows}:
             raise ValueError('Candidate IDs differ from sealed dev')
