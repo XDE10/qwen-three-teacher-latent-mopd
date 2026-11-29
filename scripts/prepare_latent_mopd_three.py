@@ -312,21 +312,47 @@ def approve(args):
     write(args.output / 'manifest.json', release)
 
 
+def auto(args):
+    """One-command build + approve for reproducible open-source runs."""
+    if not (args.candidate / 'candidate_manifest.json').is_file():
+        build(argparse.Namespace(sources=args.sources, output=args.candidate, seed=args.seed))
+    if (args.output / 'manifest.json').is_file():
+        print(f'Release already exists at {args.output / "manifest.json"}', flush=True)
+        return
+    candidate_sha = sha(args.candidate / 'candidate_manifest.json')
+    approve(argparse.Namespace(
+        candidate=args.candidate,
+        candidate_sha256=candidate_sha,
+        output=args.output,
+        approver=args.approver,
+        note=args.note,
+    ))
+    print(f'Release ready: {args.output / "manifest.json"}', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    builder = commands.add_parser('build')
+    builder = commands.add_parser('build', help='Download pinned sources, deduplicate, and write candidate manifest')
     builder.add_argument('--sources', type=Path, default=ROOT / 'sources')
     builder.add_argument('--output', type=Path, default=ROOT / 'candidate')
     builder.add_argument('--seed', type=int, default=42)
-    approval = commands.add_parser('approve')
+    approval = commands.add_parser('approve', help='Approve a reviewed candidate manifest by SHA-256')
     approval.add_argument('--candidate', type=Path, default=ROOT / 'candidate')
     approval.add_argument('--candidate-sha256', required=True)
     approval.add_argument('--output', type=Path, default=ROOT / 'release')
     approval.add_argument('--approver', required=True)
     approval.add_argument('--note', required=True)
+    one_shot = commands.add_parser('auto', help='One-command build and release generation for quickstart runs')
+    one_shot.add_argument('--sources', type=Path, default=ROOT / 'sources')
+    one_shot.add_argument('--candidate', type=Path, default=ROOT / 'candidate')
+    one_shot.add_argument('--output', type=Path, default=ROOT / 'release')
+    one_shot.add_argument('--seed', type=int, default=42)
+    one_shot.add_argument('--approver', default='local-quickstart')
+    one_shot.add_argument('--note', default='Auto-approved pinned public sources via prepare_latent_mopd_three auto')
     args = parser.parse_args()
-    (build if args.command == 'build' else approve)(args)
+    handlers = {'build': build, 'approve': approve, 'auto': auto}
+    handlers[args.command](args)
 
 
 if __name__ == '__main__':

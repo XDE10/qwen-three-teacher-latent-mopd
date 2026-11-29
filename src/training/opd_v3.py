@@ -684,7 +684,7 @@ def progress_line(record):
 def cli():
     parser = argparse.ArgumentParser(description='opd-v3 MOPD-style dual-teacher OPD (single GPU)')
     parser.add_argument('--config', required=True)
-    parser.add_argument('--output-root', help='e.g. /content/runs (the Colab VM disk)')
+    parser.add_argument('--output-root', help='output directory root (default: runs)')
     parser.add_argument('--stop-at-step', type=int,
                         help='stop after this step and save a checkpoint there; continue later with --resume-from latest')
     parser.add_argument('--resume-from',

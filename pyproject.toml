@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen-three-teacher-latent-mopd"
+version = "1.0.0"
+description = "Single-GPU three-teacher Latent-MOPD reproduction for DeepSeek-R1-Distill-Qwen-1.5B (math, code, logic)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10,<3.14"
+keywords = [
+    "llm",
+    "distillation",
+    "on-policy-distillation",
+    "latent-mopd",
+    "qwen",
+    "deepseek-r1",
+    "reasoning",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "transformers==4.57.6",
+    "peft==0.19.0",
+    "accelerate==1.10.1",
+    "safetensors>=0.4.5",
+    "huggingface_hub>=0.25.0",
+    "numpy==2.2.6",
+    "sympy==1.14.0",
+    "psutil==7.2.2",
+    "math-verify[antlr4_13_2]==0.9.0",
+]
+
+[project.optional-dependencies]
+data = [
+    "pyarrow==21.0.0",
+    "reasoning-gym==0.1.19",
+]
+dev = [
+    "pytest==8.4.2",
+    "pyarrow==21.0.0",
+    "reasoning-gym==0.1.19",
+]
+
+[project.scripts]
+latent-mopd-quickstart = "scripts.quickstart:main"
+latent-mopd-train = "src.training.latent_mopd_three:main"
+latent-mopd-prepare = "scripts.prepare_latent_mopd_three:main"
+latent-mopd-eval = "scripts.evaluate_latent_mopd_three_dev:main"
+latent-mopd-score-code = "scripts.score_code_local_v3:main"
+latent-mopd-continue = "scripts.continue_latent_mopd_three:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*", "scripts*", "tools*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"

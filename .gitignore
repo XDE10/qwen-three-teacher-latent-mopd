@@ -3,13 +3,15 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
+build/
+dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .coverage
 htmlcov/
 
-# Environments
+# Virtual environments
 .venv/
 .venv-*/
 venv/
@@ -18,7 +20,7 @@ env/
 # Cache directories
 .cache/
 
-# Training / evaluation outputs (never commit runs)
+# Training, data build, and evaluation artifacts (never commit runs or weights)
 runs/
 outputs/
 checkpoints/
@@ -28,24 +30,20 @@ checkpoints/
 *.pt
 *.pth
 
-# Third-party benchmarks restored and verified by scripts/restore_official_benchmarks.py
+# Third-party official benchmarks restored by scripts/restore_official_benchmarks.py
 data/code_benchmarks/official/*.jsonl
 
-# Local project history snapshots
+# Local archives and credentials
 /archive/
 /archives/
-
-# Credentials. They live outside the repository (~/.config/opd/, ~/.config/rclone/, /content/ on the
-# VM); these patterns only stop an accidental copy from being committed.
-gh_credentials
-*credentials*.txt
-.git-credentials
+*.zip
+*.pdf
+.env
+.env.*
 hf_token
 *.token
 rclone.conf
-.colab-drive-rclone-upload.conf
-.env
-.env.*
+.git-credentials
 
 # Local logs and OS/editor noise
 *.log
@@ -63,10 +61,4 @@ desktop.ini
 *.orig
 .idea/
 .vscode/
-
-# Local agent scratch work and third-party paper attachments; source indexes
-# and checksums remain reviewable in reports/.
 .agents/
-reports/argon_latent_mopd_papers_20261115.zip
-reports/argon_latent_mopd_audit_20261115/*.zip
-reports/argon_latent_mopd_audit_20261115/papers/*.pdf

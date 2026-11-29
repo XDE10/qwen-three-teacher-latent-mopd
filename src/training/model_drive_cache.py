@@ -1,6 +1,9 @@
-"""Stage pinned Hugging Face models on local disk, with an optional Drive mirror."""
+"""Stage pinned Hugging Face models on local disk, with an optional rclone mirror."""
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows does not provide fcntl
+    fcntl = None
 import hashlib
 import json
 import shutil
@@ -70,7 +73,8 @@ def stage_model(spec, root, drive):
     manifest = official_manifest(spec)
     files = [file['path'] for file in manifest['files']]
     with (root / (name + '.lock')).open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         if verify(folder, manifest):
             source = 'local'
         else:

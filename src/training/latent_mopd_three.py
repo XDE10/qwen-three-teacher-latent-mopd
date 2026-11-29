@@ -19,7 +19,6 @@ from src.losses.latent_opd import LOGIT_ROWS, TOP_K, hidden_alignment, loss_weig
 from src.losses.mopd_v3 import decoder_and_head, support_logits
 from src.teachers.tokenizer_audit import compare_vocabularies
 from src.training import opd_v3 as opd
-from src.training.latent_opd import STUDENT, TEACHERS as DUAL_TEACHERS
 from src.training.latent_progress import RunProgress
 from src.training.model_drive_cache import copy_model, verify
 from src.training.rollout_v3 import HFRolloutEngine
@@ -28,8 +27,15 @@ from src.training.runtime_v3 import SOURCES, build_identity, check_identity, pre
 from src.training.sampling_v2 import generation_config, resolved_contract
 
 DOMAINS = ('math', 'code', 'logic')
+STUDENT = {
+    'model': 'deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B',
+    'revision': 'ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562',
+}
 TEACHERS = {
-    **DUAL_TEACHERS,
+    'math': {'model': 'hbx/JustRL-DeepSeek-1.5B',
+             'revision': '0637e4096c789c67f9eecbe8355e0bdeddede1c2'},
+    'code': {'model': 'Fate-Zero/Archer2.0-Code-1.5B-Preview',
+             'revision': 'db1e1ff9f3c36f7177f3896358ce26edeb62ce56'},
     'logic': {'model': 'nvidia/Nemotron-Research-Reasoning-Qwen-1.5B',
               'revision': 'a8e647c7a46f04e84ce732d6fa3fa627ba343b8d'},
 }
@@ -41,7 +47,7 @@ PACK_TOKENS = 24576
 STEPS = 62
 MAX_RESPONSE = 16384
 MAX_PROMPT = 2048
-SOURCE_FILES = [*SOURCES, 'src/training/latent_mopd_three.py', 'src/training/latent_opd.py',
+SOURCE_FILES = [*SOURCES, 'src/training/latent_mopd_three.py',
                 'src/training/model_drive_cache.py', 'src/training/latent_progress.py',
                 'src/losses/latent_opd.py', 'src/teachers/tokenizer_audit.py']
 
@@ -452,8 +458,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('variant', choices=('audit', 'token', 'latent'))
     parser.add_argument('--manifest', type=Path)
-    parser.add_argument('--output-root', type=Path, default=Path(os.environ.get('OPD_OUTPUT_ROOT', 'runs')))
-    parser.add_argument('--model-drive', default=os.environ.get('OPD_MODEL_DRIVE', 'mydrive:models'))
+    parser.add_argument('--output-root', type=Path, default=Path(os.environ.get('LATENT_MOPD_OUTPUT_ROOT', os.environ.get('OPD_OUTPUT_ROOT', 'runs'))))
+    parser.add_argument('--assets-dir', type=Path, default=Path(os.environ.get('LATENT_MOPD_ASSETS_DIR', 'runs/latent_mopd_three_assets')))
+    parser.add_argument('--model-drive', default=os.environ.get('LATENT_MOPD_MODEL_MIRROR', os.environ.get('OPD_MODEL_DRIVE', '')),
+                        help='Optional rclone remote mirror for pinned weights (empty = download from Hugging Face)')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--prompts', type=int, default=PROMPTS)
     parser.add_argument('--responses', type=int, default=RESPONSES)
@@ -468,11 +476,11 @@ def main():
     if min(args.prompts, args.responses, args.steps, args.max_new_tokens, args.rollout_batch,
            args.checkpoint_every, args.keep_checkpoints) < 1:
         parser.error('Training budgets must be positive')
-    if args.steps > STEPS or (args.stop_at_step is not None and not 1 <= args.stop_at_step <= args.steps):
-        parser.error('Step budget exceeds the Table 1 schedule')
+    if args.stop_at_step is not None and not 1 <= args.stop_at_step <= args.steps:
+        parser.error('stop-at-step must be within [1, steps]')
     if args.variant != 'audit' and args.manifest is None:
         parser.error('Training requires a released manifest')
-    assets = opd.ROOT / 'runs/latent_mopd_three_assets'
+    assets = args.assets_dir if args.assets_dir.is_absolute() else (opd.ROOT / args.assets_dir)
     tok, tokenizer_path, audit = tokenizer_audit(assets)
     schedule = read_schedule(args.manifest, tok, args.steps, args.prompts) if args.manifest else []
     if args.variant == 'audit':

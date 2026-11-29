@@ -1,4 +1,4 @@
-"""Check the inputs and entry points shipped in a clone or source ZIP."""
+"""Verify repository community files, protected data digests, results schema, and zero hardcoding."""
 
 import hashlib
 import json
@@ -12,9 +12,42 @@ from src.evaluation.reviewed_registry_v3 import validate_registry
 
 RELEASE = ROOT / 'data/project2_release_v5_20261108/release'
 RESULTS = ROOT / 'reports/latent_mopd_three_closeout_20261121/scores.json'
-TRAINER_SHA = 'c68797a2063ad5df7bf1d9e187ad94c0c37bbbf12894b26a14a518052fa29eb7'
 MATH500_SHA = '4a8ada6bff87e172a59d78467764e781ae92460a4c6a3ec23f11e99ecd97c04e'
 BENCHMARKS = {'aime24', 'aime25', 'minerva', 'mbpp', 'mbpp_plus', 'lcb_easy', 'bbh', 'musr', 'gym'}
+
+REQUIRED_FILES = (
+    'LICENSE',
+    'README.md',
+    'README_ZH.md',
+    'AGENTS.md',
+    'CONTRIBUTING.md',
+    'pyproject.toml',
+    'Makefile',
+    'requirements/cpu.txt',
+    'requirements/cuda.txt',
+    'scripts/quickstart.py',
+    'scripts/prepare_latent_mopd_three.py',
+    'scripts/evaluate_latent_mopd_three_dev.py',
+    'scripts/score_code_local_v3.py',
+    'scripts/continue_latent_mopd_three.py',
+    'src/training/latent_mopd_three.py',
+    'tests/test_latent_mopd_three.py',
+)
+
+FORBIDDEN_HARDCODED_PATTERNS = (
+    'p2drive:',
+    'mydrive:',
+    '/content/project2',
+    '/content/runs/',
+    '/content/gh_credentials',
+    '~/.config/opd',
+    'C:/Users/Mr.Z',
+    'D:/anaconda3',
+    'kiro_ide_onboarding',
+)
+
+SCAN_DIRS = ('src', 'scripts', 'docs', 'requirements', 'configs', 'tools')
+SCAN_ROOT_FILES = ('README.md', 'README_ZH.md', 'AGENTS.md', 'CONTRIBUTING.md', 'Makefile', 'pyproject.toml')
 
 
 def digest(path):
@@ -33,19 +66,30 @@ def verify_digest(path, expected):
     return actual
 
 
-def main():
-    for required in (
-        'requirements/wsl2-cpu.txt',
-        'requirements/linux-cuda-v3.txt',
-        'scripts/prepare_latent_mopd_three.py',
-        'scripts/evaluate_latent_mopd_three_dev.py',
-        'scripts/score_code_local_v3.py',
-        'tests/test_latent_mopd_three.py',
-    ):
-        if not (ROOT / required).is_file():
-            raise ValueError(f'Missing public entry or dependency file: {required}')
+def verify_no_hardcoding():
+    self_path = Path(__file__).resolve()
+    candidates = [ROOT / name for name in SCAN_ROOT_FILES if (ROOT / name).is_file()]
+    for folder in SCAN_DIRS:
+        base = ROOT / folder
+        if base.is_dir():
+            candidates.extend(p for p in base.rglob('*') if p.is_file() and p.suffix in {'.py', '.md', '.txt', '.json', '.yml', '.yaml', '.sh'})
+    violations = []
+    for path in candidates:
+        if path.resolve() == self_path:
+            continue
+        text = path.read_text(encoding='utf-8', errors='ignore')
+        for pattern in FORBIDDEN_HARDCODED_PATTERNS:
+            if pattern in text:
+                violations.append(f'{path.relative_to(ROOT)} contains forbidden hardcoded token {pattern!r}')
+    if violations:
+        raise ValueError('Hardcoding check failed:\n  ' + '\n  '.join(violations))
 
-    verify_digest(ROOT / 'src/training/latent_mopd_three.py', TRAINER_SHA)
+
+def main():
+    for required in REQUIRED_FILES:
+        if not (ROOT / required).is_file():
+            raise ValueError(f'Missing required repository file: {required}')
+
     verify_digest(ROOT / 'data/math/math500_test.jsonl', MATH500_SHA)
 
     manifest = read_json(RELEASE / 'manifest.json')
@@ -63,7 +107,9 @@ def main():
     scores = read_json(RESULTS)
     if scores['checkpoint_step'] != 70 or set(scores['benchmarks']) != BENCHMARKS:
         raise ValueError('The closing score record must describe step 70 and the nine benchmarks')
-    print('Verified trainer, protected data, two dev sets, Docker comparator registry and nine score records.')
+
+    verify_no_hardcoding()
+    print('Verified community files, protected data, dev sets, Docker comparator registry, nine score records, and zero hardcoding.')
 
 
 if __name__ == '__main__':

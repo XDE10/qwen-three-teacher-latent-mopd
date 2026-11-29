@@ -1,7 +1,5 @@
-"""opd-v3 run identity: hard fields block resume, soft environment facts only warn.
+"""Run identity: hard fields block resume, soft environment facts only warn.
 
-v2 put every installed package and the platform string into one identity, so a
-new Colab session with a refreshed base image could never resume. v3 splits it.
 Hard: config, data/audit/contract/tokenizer/source digests, the resolved
 sampling contract, and the pinned torch/transformers/peft versions. Soft:
 Python/platform/GPU/CUDA strings and the full dependency list.
@@ -17,10 +15,10 @@ from src.training.runtime_v2 import REQUIRED, file_identity, read, sha, write
 
 VERSION = 'opd-runtime-v3'
 PINNED_PACKAGES = ('torch', 'transformers', 'peft')
-SOURCES = ['src/training/opd_v3.py', 'src/training/runtime_v3.py', 'src/training/sampler_v3.py',
-           'src/training/rollout_v3.py', 'src/training/teachers_v3.py', 'src/training/sampling_v2.py',
+SOURCES = ['src/training/opd_v3.py', 'src/training/runtime_v3.py',
+           'src/training/rollout_v3.py', 'src/training/sampling_v2.py',
            'src/training/runtime_v2.py', 'src/losses/mopd_v3.py', 'src/teachers/opd_contract.py',
-           'src/data/approved_training_inputs.py', 'scripts/train_project2_opd_v3.py']
+           'src/data/approved_training_inputs.py']
 NON_IDENTITY_KEYS = {'resume_from_checkpoint', 'resume_policy'}
 
 
