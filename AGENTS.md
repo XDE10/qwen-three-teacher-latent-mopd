@@ -82,7 +82,7 @@ python scripts/quickstart.py --mode prepare
 
 Outputs `runs/latent_mopd_three/release/manifest.json` (5,952 deduplicated prompts per domain for math, code, and logic).
 
-> **Virtualenv note**: `scripts/quickstart.py` installs dependencies into `.venv` without activating your shell. Before switching from `quickstart.py` to direct `python -m ...` commands below, activate `.venv` (`source .venv/bin/activate` on Linux/WSL/macOS, or `.venv\Scripts\activate` on Windows) or invoke `.venv/bin/python -m ...` (unless you passed `--use-current-python`).
+> **Virtualenv note**: `scripts/quickstart.py` installs dependencies into `.venv` without activating your shell. Before switching from `quickstart.py` to direct `python -m ...` commands below, activate `.venv` (Linux/WSL/macOS: `source .venv/bin/activate`; Windows PowerShell: `.\.venv\Scripts\Activate.ps1`; Windows CMD: `.venv\Scripts\activate.bat`) or invoke `.venv/bin/python -m ...` (POSIX) / `.\.venv\Scripts\python.exe -m ...` (Windows) directly (unless you passed `--use-current-python`).
 >
 > For strict audit mode instead of `auto`, run:
 > ```bash

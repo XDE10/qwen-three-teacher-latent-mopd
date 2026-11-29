@@ -10,11 +10,11 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from src.evaluation.benchmark_inputs import MATH500_SHA
 from src.evaluation.reviewed_registry_v3 import validate_registry
 
 RELEASE = ROOT / 'data/project2_release_v5_20261108/release'
 RESULTS = ROOT / 'reports/latent_mopd_three_closeout_20261121/scores.json'
-MATH500_SHA = '4a8ada6bff87e172a59d78467764e781ae92460a4c6a3ec23f11e99ecd97c04e'
 BENCHMARKS = {'aime24', 'aime25', 'minerva', 'mbpp', 'mbpp_plus', 'lcb_easy', 'bbh', 'musr', 'gym'}
 
 REQUIRED_FILES = (

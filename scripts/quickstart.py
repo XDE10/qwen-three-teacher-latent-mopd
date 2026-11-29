@@ -183,19 +183,32 @@ def resolve_manifest_path(manifest: Path) -> Path:
 
 
 def prepare_auto_cmd(python_exe: Path, manifest: Path) -> list[str]:
-    resolved = resolve_manifest_path(manifest)
+    resolved = resolve_manifest_path(manifest).resolve()
     if resolved.name != "manifest.json":
         raise SystemExit(
             f"--mode prepare expects --manifest to end with 'manifest.json' (got {manifest}). "
             "Pass `--manifest <release_dir>/manifest.json` or call "
             "`python -m scripts.prepare_latent_mopd_three auto --output <release_dir>` directly."
         )
+    release_dir = resolved.parent
+    if release_dir == ROOT.resolve() or release_dir.parent == release_dir:
+        raise SystemExit(
+            f"--mode prepare cannot use repository or filesystem root as release directory ({manifest}). "
+            "Pass a dedicated subdirectory such as `--manifest runs/my_release/manifest.json`."
+        )
+    if release_dir.exists() and not (release_dir / "manifest.json").is_file():
+        raise SystemExit(
+            f"Target release directory already exists without manifest.json: {release_dir}. "
+            "Choose a fresh `--manifest` path or remove the incomplete directory before retrying."
+        )
     cmd = [str(python_exe), "-m", "scripts.prepare_latent_mopd_three", "auto"]
-    if resolved.resolve() != DEFAULT_MANIFEST.resolve():
-        release_dir = resolved.parent
-        if release_dir.parent == release_dir:
-            raise SystemExit(f"Invalid --manifest directory for --mode prepare: {manifest}")
+    if resolved != DEFAULT_MANIFEST.resolve():
         candidate_dir = release_dir.with_name(release_dir.name + "_candidate")
+        if candidate_dir.exists() and not (candidate_dir / "candidate_manifest.json").is_file():
+            raise SystemExit(
+                f"Associated candidate directory already exists without candidate_manifest.json: {candidate_dir}. "
+                "Remove the incomplete candidate directory or choose a fresh `--manifest` path."
+            )
         cmd.extend(["--candidate", str(candidate_dir), "--output", str(release_dir)])
     return cmd
 

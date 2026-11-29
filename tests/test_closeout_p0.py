@@ -225,7 +225,10 @@ def test_score_code_local_v3_incremental_reuse_and_conflict_rejection(tmp_path, 
     fake_code_dev.write_text('{"sample_id": "c1", "interface": "function"}\n', encoding='utf-8')
     fake_registry = fake_root / scorer.REGISTRY
     fake_registry.parent.mkdir(parents=True, exist_ok=True)
-    fake_registry.write_text('{"c1": {"type": "exact", "status": "reviewed"}}\n', encoding='utf-8')
+    fake_registry.write_text('{"c1": {"type": "exact", "status": "reviewed", "protocol_version": "review-v3"}}\n', encoding='utf-8')
+    fake_worker = fake_root / 'scripts/code_eval_worker_v3.py'
+    fake_worker.parent.mkdir(parents=True, exist_ok=True)
+    fake_worker.write_text('# synthetic worker v3\n', encoding='utf-8')
     monkeypatch.setattr(scorer, 'ROOT', fake_root)
     patched_official = copy.deepcopy(benchmark_inputs.OFFICIAL_CODE)
     patched_official['mbppplus']['sha256'] = scorer.file_sha256(official_mbpp)
@@ -556,6 +559,10 @@ def test_checkpoint_pin_steps_segmented_continuation_and_fallback_ordering(tmp_p
         verify_completed_pinned_checkpoints(tmp_path, (65, 70), completed=80, min_step=63)
 
     # Corrupt future checkpoint-80 and checkpoint-75 -> fallback to 70, then pin (70, 75) passes & 75 regenerates
+    (tmp_path / 'metrics.jsonl').write_text(
+        ''.join(json.dumps({'step': s}) + '\n' for s in range(1, 81)),
+        encoding='utf-8',
+    )
     (tmp_path / 'checkpoint-80/student/model.safetensors').write_bytes(b'corrupt')
     (tmp_path / 'checkpoint-75/student/model.safetensors').write_bytes(b'corrupt')
     fallback_path, fallback_saved = latest_resumable_checkpoint(tmp_path, identity)

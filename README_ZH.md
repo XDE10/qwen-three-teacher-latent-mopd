@@ -112,7 +112,7 @@ python scripts/quickstart.py --mode train
 
 ### 4. 三域开发集评测与 Docker 沙箱代码评分
 
-> **虚拟环境提示**：`scripts/quickstart.py` 会将依赖安装到 `.venv`，但不会替当前 shell 激活它。切换到下方直接执行 `python -m ...` 命令前，请先激活 `.venv`（Linux/WSL/macOS 执行 `source .venv/bin/activate`，Windows 执行 `.venv\Scripts\activate`），或直接调用 `.venv/bin/python -m ...`（若使用了 `--use-current-python` 可跳过）。
+> **虚拟环境提示**：`scripts/quickstart.py` 会将依赖安装到 `.venv`，但不会替当前 shell 激活它。切换到下方直接执行 `python -m ...` 命令前，请先激活 `.venv`（Linux/WSL/macOS：`source .venv/bin/activate`；Windows PowerShell：`.\.venv\Scripts\Activate.ps1`；Windows CMD：`.venv\Scripts\activate.bat`），或直接调用对应解释器（POSIX 用 `.venv/bin/python -m ...`，Windows 用 `.\.venv\Scripts\python.exe -m ...`；若使用了 `--use-current-python` 可跳过）。
 
 ```bash
 # GPU 生成三域开发集候选（省略 --checkpoint 可测 Base R1）

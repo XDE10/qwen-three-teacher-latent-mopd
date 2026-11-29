@@ -621,7 +621,10 @@ def run(config_path, output_root=None, stop_at_step=None, resume_from=None):
     if c.get('resume_from_checkpoint'):
         validate_checkpoint(c['resume_from_checkpoint'], identity)  # all files verified BEFORE torch.load
         saved = torch.load(Path(c['resume_from_checkpoint']) / 'engine.pt', map_location='cpu', weights_only=False)
-    prepare_output(out, identity, saved['state']['step'] if saved else None, c['resume_policy'])
+    prepare_output(
+        out, identity, saved['state']['step'] if saved else None, c['resume_policy'],
+        metrics_contract='monotonic',
+    )
     write(out / 'resolved_generation.json', contracts)
     budget = {d: {'rows': len(rows), 'max_prompt_tokens': max(len(prefixes[r['sample_id']]) for r in rows)}
               for d, rows in pools.items()}

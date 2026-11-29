@@ -142,7 +142,10 @@ def test_code_dev_reuse_invalidated_when_dataset_or_registry_changes(tmp_path, m
     code_dev.write_text('{"sample_id": "c1", "interface": "function"}\n', encoding='utf-8')
     registry = fake_root / scorer.REGISTRY
     registry.parent.mkdir(parents=True)
-    registry.write_text('{"c1": {"type": "exact", "status": "reviewed"}}\n', encoding='utf-8')
+    registry.write_text('{"c1": {"type": "exact", "status": "reviewed", "protocol_version": "review-v3"}}\n', encoding='utf-8')
+    worker = fake_root / 'scripts/code_eval_worker_v3.py'
+    worker.parent.mkdir(parents=True)
+    worker.write_text('# synthetic worker v3\n', encoding='utf-8')
     monkeypatch.setattr(scorer, 'ROOT', fake_root)
     monkeypatch.setattr(scorer, 'docker_ready', lambda _images: '27.0-fake')
 
@@ -178,7 +181,7 @@ def test_code_dev_reuse_invalidated_when_dataset_or_registry_changes(tmp_path, m
     code_dev.write_text(orig_code_dev, encoding='utf-8')
 
     # Mutating reviewed_comparators.json invalidates reuse without --force
-    registry.write_text('{"c1": {"type": "float", "status": "reviewed"}}\n', encoding='utf-8')
+    registry.write_text('{"c1": {"type": "float", "status": "reviewed", "protocol_version": "review-v3"}}\n', encoding='utf-8')
     assert scorer.main([str(cand_dir), '--suites', 'code_dev', '--code-image', img, '--scores-root', str(scores_root)]) == 1
     assert len(calls) == 1
 
@@ -217,7 +220,11 @@ def test_prepare_output_archives_truncated_post_checkpoint_logs_and_rejects_pref
     prepare_output(tmp_path, identity, resume_step=2, policy='archive_future_v2')
     archives = list(tmp_path.glob('resume_archive_*'))
     assert len(archives) == 1
-    assert sorted(p.name for p in archives[0].iterdir()) == ['metrics.jsonl', 'phase_metrics.jsonl']
+    assert sorted(p.name for p in archives[0].iterdir()) == [
+        'metrics.jsonl', 'phase_metrics.jsonl', 'phase_metrics_rewind.json',
+    ]
+    rewind_meta = json.loads((archives[0] / 'phase_metrics_rewind.json').read_text(encoding='utf-8'))
+    assert rewind_meta['skipped_future'] == 1 and rewind_meta['skipped_corrupt'] == 1
     assert '{"step": 3, "loss":' in (archives[0] / 'metrics.jsonl').read_text(encoding='utf-8')
     assert [json.loads(l)['step'] for l in (tmp_path / 'metrics.jsonl').open(encoding='utf-8')] == [1, 2]
     assert [json.loads(l)['step'] for l in (tmp_path / 'phase_metrics.jsonl').open(encoding='utf-8')] == [1, 2]

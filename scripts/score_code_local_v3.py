@@ -161,6 +161,12 @@ def commit_suite_artifacts(out_dir, suite, staged_cand_dir, staged_suite_dir, sc
             shutil.rmtree(suite_backup)
 
 
+def _code_dev_worker_rel(registry_path):
+    registry = json.loads(Path(registry_path).read_text(encoding='utf-8'))
+    reviewed_v3 = any(isinstance(s, dict) and s.get('protocol_version') == 'review-v3' for s in registry.values())
+    return 'scripts/code_eval_worker_v3.py' if reviewed_v3 else 'scripts/code_eval_worker_v2.py'
+
+
 def suite_expected_identity(suite, candidate_path, *, code_image, evalplus_image, samples_per_task, root=None):
     base_root = Path(ROOT if root is None else root)
     cand_sha = file_sha256(candidate_path)
@@ -171,11 +177,16 @@ def suite_expected_identity(suite, candidate_path, *, code_image, evalplus_image
             raise ScoreError(f'Missing required code_dev dataset: {code_dev_path}')
         if not registry_path.is_file():
             raise ScoreError(f'Missing required comparator registry: {registry_path}')
+        worker_rel = _code_dev_worker_rel(registry_path)
+        worker_path = base_root / worker_rel
+        if not worker_path.is_file():
+            raise ScoreError(f'Missing required code_dev worker script: {worker_path}')
         return {
             'scoring_protocol_version': CODE_DEV_PROTOCOL_VERSION,
             'candidate_sha256': cand_sha,
             'dataset_sha256': file_sha256(code_dev_path),
             'registry_sha256': file_sha256(registry_path),
+            'worker_sha256': file_sha256(worker_path),
             'image_id': code_image or DEFAULT_IMAGE,
         }
     try:
@@ -249,6 +260,8 @@ def plan_suite_actions(local_dir, requested_suites, existing_suites, *,
 
 
 def score_code_dev(candidates, out, image):
+    candidates = Path(candidates).resolve()
+    out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     cmd = [
         sys.executable, '-m', 'scripts.evaluate_code_v2',
@@ -262,11 +275,18 @@ def score_code_dev(candidates, out, image):
         cmd += ['--image-id', image]
     result = run(cmd, log=out / 'evaluate.log', timeout=4 * 3600)
     report_path = out / 'student.json'
+    if report_path.is_file():
+        report = json.loads(report_path.read_text(encoding='utf-8'))
+        if 'results' not in report:
+            return {
+                'status': report.get('status') or 'failed',
+                'category': report.get('category'),
+                'error': report.get('error'),
+                'exit_code': result.returncode,
+                'log': 'code_dev/evaluate.log',
+            }
     if result.returncode or not report_path.is_file():
         return {'status': 'failed', 'exit_code': result.returncode, 'log': 'code_dev/evaluate.log'}
-    report = json.loads(report_path.read_text(encoding='utf-8'))
-    if 'results' not in report:
-        return {'status': report.get('status'), 'category': report.get('category'), 'error': report.get('error')}
     rows = {row['sample_id']: row for row in read_jsonl(ROOT / CODE_DEV)}
     statuses, by_interface = {}, {}
     for item in report['results']:
@@ -289,12 +309,17 @@ def score_code_dev(candidates, out, image):
         'pass_rate_excluding_blocked': passed / (total - blocked) if total > blocked else None,
         'by_interface': by_interface,
         'status_counts': statuses,
+        'dataset_sha256': report.get('data_sha256'),
+        'registry_sha256': report.get('registry_sha256'),
+        'worker_sha256': report.get('worker_sha256'),
         'image_id': report.get('image_id'),
         'note': 'internal dev with reviewed comparators; not official EvalPlus',
     }
 
 
 def score_evalplus(suite, candidates, out, image, samples_per_task=1, root=None):
+    candidates = Path(candidates).resolve()
+    out = Path(out).resolve()
     base_root = ROOT if root is None else root
     dataset, _ = OFFICIAL[suite]
     try:
@@ -388,7 +413,7 @@ def main(argv=None):
     except (ScoreError, subprocess.TimeoutExpired) as error:
         say(f'FAILED: {error}')
         return 2
-    root, status = Path(os.path.expanduser(a.scores_root)), 0
+    root, status = Path(os.path.expanduser(a.scores_root)).resolve(), 0
     for source in a.sources:
         group, model = naming(source)
         out = root / group / model
@@ -463,19 +488,46 @@ def main(argv=None):
                 status = 1
             else:
                 with tempfile.TemporaryDirectory(prefix=f'.staging-{suite}-', dir=out) as staging_root:
-                    staging = Path(staging_root)
+                    staging = Path(staging_root).resolve()
                     staged_candidates = copy_suite_candidate(local_dir, staging / 'candidates', suite)
                     staged_suite_dir = staging / suite
-                    if suite == 'code_dev':
-                        say(f'{model}: code_dev ...')
-                        entry = score_code_dev(staged_candidates, staged_suite_dir, a.code_image)
+                    staged_cand_sha = file_sha256(staged_candidates)
+                    if staged_cand_sha != expected['candidate_sha256']:
+                        entry = {
+                            'status': 'failed',
+                            'error': (
+                                f'Candidate file changed between preflight and staging for {suite}: '
+                                f'preflight={expected["candidate_sha256"]} vs staged={staged_cand_sha}'
+                            ),
+                            'candidate_sha256': staged_cand_sha,
+                        }
                     else:
-                        say(f'{model}: {suite} (n={a.samples_per_task}) ...')
-                        entry = score_evalplus(
-                            suite, staged_candidates, staged_suite_dir, a.evalplus_image,
-                            samples_per_task=a.samples_per_task,
-                        )
-                    entry.update(expected)
+                        if suite == 'code_dev':
+                            say(f'{model}: code_dev ...')
+                            entry = score_code_dev(staged_candidates, staged_suite_dir, a.code_image)
+                        else:
+                            say(f'{model}: {suite} (n={a.samples_per_task}) ...')
+                            entry = score_evalplus(
+                                suite, staged_candidates, staged_suite_dir, a.evalplus_image,
+                                samples_per_task=a.samples_per_task,
+                            )
+                        # Verify measured identity fields never disagree with preflight expectations;
+                        # never overwrite mismatched actual measurements with preflight hashes.
+                        mismatches = [
+                            f'{k}: preflight={v!r} vs measured={entry[k]!r}'
+                            for k, v in expected.items()
+                            if k in entry and entry[k] is not None and entry[k] != v
+                        ]
+                        if mismatches:
+                            entry['status'] = 'failed'
+                            entry['error'] = (
+                                f'Input/protocol identity changed during scoring for {suite}: '
+                                + '; '.join(mismatches)
+                            )
+                        else:
+                            for k, v in expected.items():
+                                if entry.get(k) is None:
+                                    entry[k] = v
                     entry['source'] = str(source)
                     succeeded = entry.get('status') in ('scored', 'executed')
                     if succeeded or not has_valid_prev:

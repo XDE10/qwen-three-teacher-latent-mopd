@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import time
+import uuid
 
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -155,36 +157,52 @@ def validate_parent_history_prefix(parent_history, plan, parent_step):
     return prefix
 
 
+def _write_bytes_atomic(path, data):
+    path = Path(path)
+    tmp = path.with_name(f'.{path.name}.{time.time_ns()}.{uuid.uuid4().hex[:8]}.tmp')
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
 def copy_parent_telemetry_prefix(parent_dir, output_dir, prefix_rows, parent_step):
-    """Copy strictly 1..parent_step metrics and <= parent_step phase_metrics into the child run."""
+    """Copy strictly 1..parent_step metrics and <= parent_step phase_metrics atomically into the child run."""
+    from src.training.runtime_v3 import partition_phase_history
+
     parent_dir = Path(parent_dir)
     output_dir = Path(output_dir)
     metrics_dst = output_dir / 'metrics.jsonl'
-    if not metrics_dst.exists():
-        metrics_dst.write_text(
-            ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in prefix_rows),
-            encoding='utf-8',
-        )
+    if metrics_dst.exists():
+        existing_prefix = []
+        with metrics_dst.open(encoding='utf-8') as stream:
+            for line_no, raw in enumerate(stream, 1):
+                if not raw.strip():
+                    continue
+                if len(existing_prefix) == parent_step:
+                    break
+                try:
+                    existing_prefix.append(json.loads(raw))
+                except json.JSONDecodeError as error:
+                    raise ValueError(
+                        f'Existing child metrics.jsonl is corrupted at line {line_no} within parent prefix 1..{parent_step}'
+                    ) from error
+        if existing_prefix != prefix_rows:
+            raise ValueError(
+                f'Existing child metrics.jsonl does not match validated parent prefix 1..{parent_step}'
+            )
+    else:
+        metrics_bytes = ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in prefix_rows).encode('utf-8')
+        _write_bytes_atomic(metrics_dst, metrics_bytes)
+
     phase_src = parent_dir / 'phase_metrics.jsonl'
     phase_dst = output_dir / 'phase_metrics.jsonl'
     if not phase_dst.exists() and phase_src.is_file():
-        kept_phase = []
-        with phase_src.open(encoding='utf-8') as stream:
-            for raw in stream:
-                if not raw.strip():
-                    continue
-                try:
-                    row = json.loads(raw)
-                except json.JSONDecodeError:
-                    break
-                step = row.get('step') if isinstance(row, dict) else None
-                if not isinstance(step, int) or isinstance(step, bool) or step > parent_step:
-                    break
-                kept_phase.append(row)
-        phase_dst.write_text(
-            ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in kept_phase),
-            encoding='utf-8',
-        )
+        kept_phase, _, _ = partition_phase_history(phase_src, parent_step)
+        phase_bytes = ''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in kept_phase).encode('utf-8')
+        _write_bytes_atomic(phase_dst, phase_bytes)
 
 
 def segment_stops(parent_step, stop, checkpoint_every):
@@ -308,10 +326,31 @@ def main(argv=None):
         'schedule_sha256': hashlib.sha256(plan_bytes).hexdigest(),
         'recipe': 'unchanged; teacher-local crossfade preserved; no optimizer or RNG reset',
     }
+    original_latest = trainer.latest_resumable_checkpoint
+    expected = copy.deepcopy(current)
+    expected['hard']['config'].update(steps=args.target_step, output_dir=str(output.resolve()))
+    expected['hard'] = derive_hard(parent['hard'], expected['hard'], lineage, output, args.target_step)
+
+    # Read-only pre-flight validation of any existing child directory BEFORE writing anything.
+    completed = parent_step
+    existing_schedule = output / 'extension_schedule.jsonl'
+    if output.exists():
+        if (output / 'run_identity.json').exists():
+            check_identity(json.loads((output / 'run_identity.json').read_text(encoding='utf-8')), expected)
+        if existing_schedule.exists() and sha(existing_schedule) != lineage['schedule_sha256']:
+            raise ValueError('Existing extension_schedule.jsonl does not match requested continuation plan')
+        if any(output.glob('checkpoint-*')):
+            _, resumed = original_latest(output, expected)
+            completed = resumed['step']
+            del resumed
+            trainer.verify_completed_pinned_checkpoints(output, pin_steps, completed, min_step=parent_step + 1)
+    if completed > stop:
+        raise ValueError('The derived run has already passed the requested stop')
+
     output.mkdir(parents=True, exist_ok=True)
     copy_parent_telemetry_prefix(parent_path.parent, output, history_prefix, parent_step)
-    (output / 'extension_schedule.jsonl').write_bytes(plan_bytes)
-    original_latest = trainer.latest_resumable_checkpoint
+    if not existing_schedule.exists():
+        _write_bytes_atomic(existing_schedule, plan_bytes)
 
     def child_identity(config, generation, project_root, sources):
         identity = build_identity(config, generation, project_root, sources=sources)
@@ -336,17 +375,6 @@ def main(argv=None):
 
     trainer.build_identity = child_identity
     trainer.latest_resumable_checkpoint = resume_child_or_parent
-    completed = parent_step
-    if any(output.glob('checkpoint-*')):
-        expected = copy.deepcopy(current)
-        expected['hard']['config'].update(steps=args.target_step, output_dir=str(output.resolve()))
-        expected['hard'] = derive_hard(parent['hard'], expected['hard'], lineage, output, args.target_step)
-        _, resumed = original_latest(output, expected)
-        completed = resumed['step']
-        del resumed
-        trainer.verify_completed_pinned_checkpoints(output, pin_steps, completed, min_step=parent_step + 1)
-    if completed > stop:
-        raise ValueError('The derived run has already passed the requested stop')
 
     run_args = argparse.Namespace(
         variant='latent', manifest=manifest, output_root=args.output_root.resolve(),

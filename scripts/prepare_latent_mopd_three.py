@@ -6,11 +6,13 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
+import uuid
 from collections import Counter
 from pathlib import Path
 
 from src.data.decontamination_v5 import ProtectedIndex, strip_code_boilerplate, words
-from src.evaluation.benchmark_inputs import OFFICIAL_CODE
+from src.evaluation.benchmark_inputs import MATH500_SHA, OFFICIAL_CODE
 from src.training.latent_mopd_three import (
     DOMAINS, MAX_PROMPT, PROMPTS, STEPS, STUDENT, build_schedule, render_prefix,
 )
@@ -120,7 +122,7 @@ def fetch(root, dataset, relative, local=None, *, expected_sha256=None):
             )
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-        partial = path.with_name(f'.{path.name}.{os.getpid()}.part')
+        partial = path.with_name(f'.{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.part')
         url = hf_dataset_url(repo, revision, relative)
         try:
             subprocess.run(
@@ -218,6 +220,8 @@ def protected_rows(sources):
         protected[domain] = [(r['sample_id'], 'v5_dev', r['problem']) for r in json_rows(path)]
 
     math500 = Path('data/math/math500_test.jsonl')
+    if sha(math500) != MATH500_SHA:
+        raise ValueError(f'MATH-500 benchmark digest mismatch for {math500}')
     protected['math'].extend((r['sample_id'], 'math500', r['problem']) for r in json_rows(math500))
     for name in ('aime24', 'aime25', 'minerva'):
         path = sources[name][0]
@@ -292,11 +296,47 @@ def logic_holdout(tokenizer):
     return result
 
 
+def verify_sealed_manifest_dir(folder, *, expected_schema, manifest_name):
+    """Verify that a candidate or release directory is readable, complete, and digest-intact."""
+    folder = Path(folder)
+    manifest_path = folder / manifest_name
+    if not manifest_path.is_file():
+        raise ValueError(
+            f'Incomplete directory {folder}: missing {manifest_name}. '
+            'Inspect or remove the partial directory before retrying.'
+        )
+    try:
+        doc = read(manifest_path)
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f'Unreadable {manifest_path}: {error}') from error
+    if not isinstance(doc, dict) or doc.get('schema') != expected_schema:
+        raise ValueError(f'Invalid schema in {manifest_path}: expected {expected_schema!r}')
+    files = doc.get('files')
+    if not isinstance(files, dict) or not files:
+        raise ValueError(f'Missing or empty files mapping in {manifest_path}')
+    if expected_schema == 'latent-mopd-three-candidate-1':
+        if doc.get('approved_training_files'):
+            raise ValueError(f'Candidate manifest {manifest_path} unexpectedly lists approved_training_files')
+    else:
+        if not doc.get('approval', {}).get('approver'):
+            raise ValueError(f'Release manifest {manifest_path} is missing approval.approver')
+        for req_name in (*doc.get('approved_training_files', ()), *doc.get('approved_evaluation_files', ()),
+                         doc.get('protected_dev_ids_file'), 'schedule.jsonl'):
+            if not req_name or req_name not in files:
+                raise ValueError(f'Release manifest {manifest_path} is missing required sealed file {req_name!r}')
+    for name, meta in files.items():
+        expected_sha = meta['sha256'] if isinstance(meta, dict) else meta
+        target = folder / name
+        if Path(name).name != name or not target.is_file() or sha(target) != expected_sha:
+            raise ValueError(f'Changed/missing sealed file {name!r} in {folder}')
+    return doc
+
+
 def build(args):
     from huggingface_hub import snapshot_download
     from transformers import AutoTokenizer
 
-    output = args.output
+    output = Path(args.output)
     if output.exists():
         raise FileExistsError(output)
     sources = get_sources(args.sources)
@@ -320,29 +360,36 @@ def build(args):
         )
         print(f'{domain}: {len(pools[domain])} candidate prompts, filtered {dict(stats[domain])}', flush=True)
     schedule = build_schedule(pools)
-    output.mkdir(parents=True)
-    for domain, rows in pools.items():
-        write_rows(output / f'{domain}_train.jsonl',
-                   ({**r, 'training_approved': False} for r in rows))
-    for split, rows in holdout.items():
-        write_rows(output / f'logic_{split}.jsonl', rows)
-    write_rows(output / 'schedule.jsonl',
-               ({'step': step, 'domain': domain, 'sample_ids': [r['sample_id'] for r in rows]}
-                for step, (domain, rows) in enumerate(schedule, 1)))
-    write(output / 'protected_ids.json', {'sample_ids': sorted({i for values in protected.values() for i, _, _ in values})})
-    doc = {'schema': 'latent-mopd-three-candidate-1', 'student': STUDENT, 'seed': args.seed,
-           'source_files': {name: meta for name, (_, meta) in sources.items()},
-           'reasoning_gym': {'version': GYM_VERSION, 'tasks': LOGIC_TASKS, 'seeds': GYM_SEEDS},
-           'protection_inputs': {path.as_posix(): sha(path) for path in [
-               V5 / 'manifest.json', Path('data/math/math500_test.jsonl'),
-               *(Path(meta['path']) for meta in OFFICIAL_CODE.values()),
-           ]},
-           'pool_rows': {d: len(pools[d]) for d in DOMAINS}, 'filtered': stats,
-           'protected_sets': Counter(name for rows in protected.values() for _, name, _ in rows),
-           'steps': STEPS, 'prompts_per_step': PROMPTS, 'approved_training_files': [],
-           'approved_evaluation_files': [],
-           'files': {p.name: {'sha256': sha(p)} for p in output.iterdir() if p.is_file()}}
-    write(output / 'candidate_manifest.json', doc)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f'.staging-{output.name}-', dir=output.parent))
+    try:
+        for domain, rows in pools.items():
+            write_rows(staging / f'{domain}_train.jsonl',
+                       ({**r, 'training_approved': False} for r in rows))
+        for split, rows in holdout.items():
+            write_rows(staging / f'logic_{split}.jsonl', rows)
+        write_rows(staging / 'schedule.jsonl',
+                   ({'step': step, 'domain': domain, 'sample_ids': [r['sample_id'] for r in rows]}
+                    for step, (domain, rows) in enumerate(schedule, 1)))
+        write(staging / 'protected_ids.json', {'sample_ids': sorted({i for values in protected.values() for i, _, _ in values})})
+        doc = {'schema': 'latent-mopd-three-candidate-1', 'student': STUDENT, 'seed': args.seed,
+               'source_files': {name: meta for name, (_, meta) in sources.items()},
+               'reasoning_gym': {'version': GYM_VERSION, 'tasks': LOGIC_TASKS, 'seeds': GYM_SEEDS},
+               'protection_inputs': {path.as_posix(): sha(path) for path in [
+                   V5 / 'manifest.json', Path('data/math/math500_test.jsonl'),
+                   *(Path(meta['path']) for meta in OFFICIAL_CODE.values()),
+               ]},
+               'pool_rows': {d: len(pools[d]) for d in DOMAINS}, 'filtered': stats,
+               'protected_sets': Counter(name for rows in protected.values() for _, name, _ in rows),
+               'steps': STEPS, 'prompts_per_step': PROMPTS, 'approved_training_files': [],
+               'approved_evaluation_files': [],
+               'files': {p.name: {'sha256': sha(p)} for p in staging.iterdir() if p.is_file()}}
+        write(staging / 'candidate_manifest.json', doc)
+        staging.rename(output)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging)
+        raise
     print(f'{output}/candidate_manifest.json {sha(output / "candidate_manifest.json")}', flush=True)
 
 
@@ -350,50 +397,70 @@ def approve(args):
     """The project owner records explicit approval of one immutable candidate."""
     from datetime import datetime, timezone
 
-    candidate = args.candidate
+    candidate = Path(args.candidate)
     path = candidate / 'candidate_manifest.json'
     if sha(path) != args.candidate_sha256:
         raise ValueError('Candidate manifest does not match the digest reviewed by the owner')
-    doc = read(path)
-    if doc['schema'] != 'latent-mopd-three-candidate-1' or doc['approved_training_files']:
-        raise ValueError('Invalid candidate manifest')
-    for name, meta in doc['files'].items():
-        if Path(name).name != name or sha(candidate / name) != meta['sha256']:
-            raise ValueError('Changed/invalid candidate file ' + name)
-    if args.output.exists():
-        raise FileExistsError(args.output)
-    args.output.mkdir(parents=True)
-    training = [f'{d}_train.jsonl' for d in DOMAINS]
-    evaluation = ['logic_dev.jsonl', 'logic_test.jsonl']
-    for name in training:
-        write_rows(args.output / name, ({**row, 'training_approved': True} for row in json_rows(candidate / name)))
-    for name in [*evaluation, 'protected_ids.json', 'schedule.jsonl']:
-        shutil.copyfile(candidate / name, args.output / name)
-    release = {**doc, 'schema': 'latent-mopd-three-release-1', 'candidate_sha256': args.candidate_sha256,
-               'protected_dev_ids_file': 'protected_ids.json', 'approved_training_files': training,
-               'approved_evaluation_files': evaluation,
-               'files': {p.name: {'sha256': sha(p)} for p in args.output.iterdir() if p.is_file()},
-               'approval': {'approver': args.approver, 'note': args.note,
-                            'timestamp_utc': datetime.now(timezone.utc).isoformat()}}
-    write(args.output / 'manifest.json', release)
+    doc = verify_sealed_manifest_dir(
+        candidate,
+        expected_schema='latent-mopd-three-candidate-1',
+        manifest_name='candidate_manifest.json',
+    )
+    output = Path(args.output)
+    if output.exists():
+        raise FileExistsError(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f'.staging-{output.name}-', dir=output.parent))
+    try:
+        training = [f'{d}_train.jsonl' for d in DOMAINS]
+        evaluation = ['logic_dev.jsonl', 'logic_test.jsonl']
+        for name in training:
+            write_rows(staging / name, ({**row, 'training_approved': True} for row in json_rows(candidate / name)))
+        for name in [*evaluation, 'protected_ids.json', 'schedule.jsonl']:
+            shutil.copyfile(candidate / name, staging / name)
+        release = {**doc, 'schema': 'latent-mopd-three-release-1', 'candidate_sha256': args.candidate_sha256,
+                   'protected_dev_ids_file': 'protected_ids.json', 'approved_training_files': training,
+                   'approved_evaluation_files': evaluation,
+                   'files': {p.name: {'sha256': sha(p)} for p in staging.iterdir() if p.is_file()},
+                   'approval': {'approver': args.approver, 'note': args.note,
+                                'timestamp_utc': datetime.now(timezone.utc).isoformat()}}
+        write(staging / 'manifest.json', release)
+        staging.rename(output)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging)
+        raise
 
 
 def auto(args):
     """One-command build + approve for reproducible open-source runs."""
-    if not (args.candidate / 'candidate_manifest.json').is_file():
-        build(argparse.Namespace(sources=args.sources, output=args.candidate, seed=args.seed))
-    if (args.output / 'manifest.json').is_file():
-        print(f'Release already exists at {args.output / "manifest.json"}', flush=True)
+    output = Path(args.output)
+    candidate = Path(args.candidate)
+    if output.exists():
+        verify_sealed_manifest_dir(
+            output,
+            expected_schema='latent-mopd-three-release-1',
+            manifest_name='manifest.json',
+        )
+        print(f'Release already exists and verified at {output / "manifest.json"}', flush=True)
         return
-    candidate_sha = sha(args.candidate / 'candidate_manifest.json')
+    if candidate.exists():
+        verify_sealed_manifest_dir(
+            candidate,
+            expected_schema='latent-mopd-three-candidate-1',
+            manifest_name='candidate_manifest.json',
+        )
+    else:
+        build(argparse.Namespace(sources=args.sources, output=candidate, seed=args.seed))
+    candidate_sha = sha(candidate / 'candidate_manifest.json')
     approve(argparse.Namespace(
-        candidate=args.candidate,
+        candidate=candidate,
         candidate_sha256=candidate_sha,
-        output=args.output,
+        output=output,
         approver=args.approver,
         note=args.note,
     ))
-    print(f'Release ready: {args.output / "manifest.json"}', flush=True)
+    print(f'Release ready: {output / "manifest.json"}', flush=True)
 
 
 def main():

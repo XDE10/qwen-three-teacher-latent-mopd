@@ -8,6 +8,7 @@ import importlib.metadata
 import json
 import os
 import platform
+import shutil
 import sys
 import time
 import uuid
@@ -33,15 +34,17 @@ def package_version(name):
 
 def build_identity(config, generation, root, sources=SOURCES):
     root = Path(root).resolve()
-    tokenizer = root / config['tokenizer_path']
+    tokenizer_cfg = Path(config['tokenizer_path'])
+    tokenizer = tokenizer_cfg.resolve() if tokenizer_cfg.is_absolute() else (root / tokenizer_cfg).resolve()
     tokenizer_files = [p for p in tokenizer.rglob('*') if p.is_file() and '.cache' not in p.parts]
     if not tokenizer_files:
         raise ValueError('Empty tokenizer directory')
+    tokenizer_base = root if tokenizer.is_relative_to(root) else tokenizer
     hard = {'config': {k: v for k, v in config.items() if k not in NON_IDENTITY_KEYS},
             'manifest_sha': sha(root / config['data_manifest']),
             'audit_sha': sha(root / config['tokenizer_audit']),
             'prompt_contract_sha': sha(root / 'configs/project2_prompt_contract.json'),
-            'tokenizer_files': file_identity(tokenizer_files, root),
+            'tokenizer_files': file_identity(tokenizer_files, tokenizer_base),
             'source_files': file_identity([root / s for s in sources], root),
             'generation': generation,
             'pinned_packages': {name: package_version(name) for name in PINNED_PACKAGES}}
@@ -113,71 +116,114 @@ def _read_physical_lines(path):
         return [line for line in stream if line.strip()]
 
 
-def _write_jsonl_atomic(path, rows):
+def _stage_jsonl_temp(path, rows):
     path = Path(path)
     tmp = path.with_name(f'.{path.name}.{time.time_ns()}.{uuid.uuid4().hex[:8]}.tmp')
-    try:
-        tmp.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows), encoding='utf-8')
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
+    tmp.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows), encoding='utf-8')
+    return tmp
 
 
-def _partition_metrics_history(log, resume_step):
-    """Validate contiguous metrics history 1..resume_step and isolate any later/truncated tail."""
+def _partition_metrics_history(log, resume_step, *, metrics_contract='contiguous'):
+    """Validate metrics history up to resume_step and isolate any later/truncated tail.
+
+    Contracts:
+      - 'contiguous': requires metrics.jsonl with contiguous steps 1..resume_step when resume_step > 0
+        (lines strictly after step == resume_step are treated as post-checkpoint tail).
+      - 'monotonic': allows boundary/empty gaps (e.g. legacy opd_v3 where checkpoint is sealed
+        before metrics flush), while still rejecting mid-history corruption and duplicate/decreasing steps.
+    """
+    if metrics_contract not in ('contiguous', 'monotonic'):
+        raise ValueError(f'Unknown metrics_contract: {metrics_contract!r}')
     if not log.exists():
+        if metrics_contract == 'contiguous' and resume_step > 0:
+            raise ValueError(
+                f'Missing metrics.jsonl for resume_step={resume_step} under contiguous metrics contract'
+            )
         return [], False
     raw_lines = _read_physical_lines(log)
     if not raw_lines:
+        if metrics_contract == 'contiguous' and resume_step > 0:
+            raise ValueError(
+                f'Empty metrics.jsonl for resume_step={resume_step} under contiguous metrics contract'
+            )
         return [], False
     prefix = []
+    last_step = 0
     for idx, line in enumerate(raw_lines, 1):
-        if len(prefix) == resume_step:
-            return prefix, True
         try:
             row = json.loads(line)
         except json.JSONDecodeError as error:
+            if last_step == resume_step:
+                return prefix, True
+            if metrics_contract == 'monotonic' and idx == len(raw_lines) and last_step == resume_step - 1:
+                return prefix, True
             raise ValueError(
                 f'Corrupted metrics.jsonl at line {idx} within resumed prefix 1..{resume_step}: {error}'
             ) from error
         step = row.get('step') if isinstance(row, dict) else None
-        expected = len(prefix) + 1
-        if not isinstance(step, int) or isinstance(step, bool) or step != expected:
+        if not isinstance(step, int) or isinstance(step, bool) or step < 1:
+            if last_step == resume_step:
+                return prefix, True
             raise ValueError(
-                f'Non-contiguous metrics.jsonl at line {idx}: expected step {expected} '
-                f'within resumed prefix 1..{resume_step}, got {step!r}'
+                f'Invalid step in metrics.jsonl at line {idx} within resumed prefix 1..{resume_step}: {step!r}'
             )
+        if step > resume_step:
+            if metrics_contract == 'contiguous' and last_step != resume_step:
+                raise ValueError(
+                    f'Non-contiguous metrics.jsonl at line {idx}: expected step {last_step + 1} '
+                    f'within resumed prefix 1..{resume_step}, got {step!r}'
+                )
+            return prefix, True
+        if step <= last_step:
+            raise ValueError(
+                f'Non-monotonic metrics.jsonl at line {idx}: step {step} follows {last_step}'
+            )
+        if metrics_contract == 'contiguous':
+            expected = last_step + 1
+            if step != expected:
+                raise ValueError(
+                    f'Non-contiguous metrics.jsonl at line {idx}: expected step {expected} '
+                    f'within resumed prefix 1..{resume_step}, got {step!r}'
+                )
         prefix.append(row)
-    if len(prefix) != resume_step:
+        last_step = step
+    if metrics_contract == 'contiguous' and resume_step > 0 and last_step != resume_step:
         raise ValueError(
-            f'Incomplete metrics.jsonl history: found steps 1..{len(prefix)}, '
+            f'Incomplete metrics.jsonl history: found steps 1..{last_step}, '
             f'expected contiguous 1..{resume_step}'
         )
     return prefix, False
 
 
-def _partition_phase_history(phase_log, resume_step):
-    """Keep valid phase_metrics.jsonl events <= resume_step; flag any later/corrupt tail."""
-    if not phase_log.exists():
-        return [], False
+def partition_phase_history(phase_log, resume_step):
+    """Scan all physical lines of phase_metrics.jsonl, keeping valid events <= resume_step."""
+    if not Path(phase_log).exists():
+        return [], False, {'skipped_corrupt': 0, 'skipped_future': 0}
     raw_lines = _read_physical_lines(phase_log)
     if not raw_lines:
-        return [], False
+        return [], False, {'skipped_corrupt': 0, 'skipped_future': 0}
     kept = []
+    skipped_corrupt = 0
+    skipped_future = 0
     for line in raw_lines:
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
-            return kept, True
+            skipped_corrupt += 1
+            continue
         step = row.get('step') if isinstance(row, dict) else None
-        if not isinstance(step, int) or isinstance(step, bool) or step > resume_step:
-            return kept, True
+        if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+            skipped_corrupt += 1
+            continue
+        if step > resume_step:
+            skipped_future += 1
+            continue
         kept.append(row)
-    return kept, False
+    stats = {'skipped_corrupt': skipped_corrupt, 'skipped_future': skipped_future}
+    return kept, (skipped_corrupt > 0 or skipped_future > 0), stats
 
 
-def prepare_output(out, identity, resume_step=None, policy='reject'):
+def prepare_output(out, identity, resume_step=None, policy='reject', *, metrics_contract='contiguous'):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     identity_path = out / 'run_identity.json'
@@ -191,21 +237,49 @@ def prepare_output(out, identity, resume_step=None, policy='reject'):
             raise ValueError('Existing run requires explicit resume or new output')
     else:
         later = [p for p in checkpoints if int(p.name.split('-')[-1]) > resume_step]
-        prefix_rows, has_later_metrics = _partition_metrics_history(log, resume_step)
-        phase_prefix_rows, has_later_phase = _partition_phase_history(phase_log, resume_step)
+        prefix_rows, has_later_metrics = _partition_metrics_history(
+            log, resume_step, metrics_contract=metrics_contract
+        )
+        phase_prefix_rows, has_later_phase, phase_stats = partition_phase_history(phase_log, resume_step)
         if later or has_later_metrics or has_later_phase:
             if policy != 'archive_future_v2':
                 raise ValueError('Later checkpoints/log steps require archive_future_v2')
-            archive = out / f'resume_archive_{time.time_ns()}_{uuid.uuid4().hex[:8]}'
-            archive.mkdir()
-            for p in later:
-                p.rename(archive / p.name)
-            if log.exists() and (later or has_later_metrics):
-                log.rename(archive / log.name)
-                _write_jsonl_atomic(log, prefix_rows)
-            if phase_log.exists() and (later or has_later_phase):
-                phase_log.rename(archive / phase_log.name)
-                _write_jsonl_atomic(phase_log, phase_prefix_rows)
+            rewrite_metrics = log.exists() and (later or has_later_metrics)
+            rewrite_phase = phase_log.exists() and (later or has_later_phase)
+            metrics_tmp = None
+            phase_tmp = None
+            archive = None
+            try:
+                # Stage and verify replacement logs BEFORE archiving or mutating live paths.
+                if rewrite_metrics:
+                    metrics_tmp = _stage_jsonl_temp(log, prefix_rows)
+                if rewrite_phase:
+                    phase_tmp = _stage_jsonl_temp(phase_log, phase_prefix_rows)
+                archive = out / f'resume_archive_{time.time_ns()}_{uuid.uuid4().hex[:8]}'
+                archive.mkdir()
+                if rewrite_metrics:
+                    shutil.copy2(log, archive / log.name)
+                if rewrite_phase:
+                    shutil.copy2(phase_log, archive / phase_log.name)
+                    if phase_stats['skipped_corrupt'] or phase_stats['skipped_future']:
+                        write(archive / 'phase_metrics_rewind.json', {
+                            'resume_step': resume_step,
+                            'kept_events': len(phase_prefix_rows),
+                            **phase_stats,
+                        })
+                if metrics_tmp is not None:
+                    os.replace(metrics_tmp, log)
+                    metrics_tmp = None
+                if phase_tmp is not None:
+                    os.replace(phase_tmp, phase_log)
+                    phase_tmp = None
+                for p in later:
+                    p.rename(archive / p.name)
+            finally:
+                if metrics_tmp is not None and metrics_tmp.exists():
+                    metrics_tmp.unlink()
+                if phase_tmp is not None and phase_tmp.exists():
+                    phase_tmp.unlink()
     if warnings:
         write(out / ('resume_soft_differences_' + str(time.time_ns()) + '.json'),
               {'differing_soft_fields': warnings, 'policy': 'warn_only'})

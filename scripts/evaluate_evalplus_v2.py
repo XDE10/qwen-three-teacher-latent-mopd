@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import sys
 from src.evaluation.benchmark_inputs import read_jsonl, verify_official_code_benchmark
 from src.evaluation.evalplus_v2 import (
     convert_predictions,
@@ -44,13 +45,16 @@ def main(argv=None):
         'comparability_note': 'Resource policy differs from legacy runs; do not silently pool results.',
         'samples_sha256': sha(destination), 'command': command, 'task_ids': [t['task_id'] for t in tasks],
         'status': '未验证', 'scores_separate_from_internal_dev': True}
+    exit_code = 0
     if a.execute_docker:
         subprocess.run([docker_binary(), 'image', 'inspect', a.image_id], check=True, stdout=subprocess.PIPE)
         completed = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         (out / 'evalplus.log').write_text(completed.stdout, encoding='utf-8')
         identity.update(exit_code=completed.returncode, status='executed' if completed.returncode == 0 else 'failed')
+        exit_code = completed.returncode
     write(out / 'official_protocol.json', identity)
+    return exit_code
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

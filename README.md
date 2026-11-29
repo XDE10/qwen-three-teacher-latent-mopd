@@ -112,7 +112,7 @@ To resume an interrupted run in the same output directory, append `--resume` to 
 
 ### 4. Dev Evaluation & Docker Sandboxed Code Scoring
 
-> **Virtualenv note**: `scripts/quickstart.py` installs dependencies into `.venv` without activating your current shell. Before running direct `python -m ...` commands below, activate `.venv` (`source .venv/bin/activate` on Linux/WSL/macOS, or `.venv\Scripts\activate` on Windows) or invoke `.venv/bin/python -m ...` (skip if you used `--use-current-python`).
+> **Virtualenv note**: `scripts/quickstart.py` installs dependencies into `.venv` without activating your current shell. Before running direct `python -m ...` commands below, activate `.venv` (Linux/WSL/macOS: `source .venv/bin/activate`; Windows PowerShell: `.\.venv\Scripts\Activate.ps1`; Windows CMD: `.venv\Scripts\activate.bat`) or invoke the interpreter directly (`.venv/bin/python -m ...` on POSIX, `.\.venv\Scripts\python.exe -m ...` on Windows; skip if you used `--use-current-python`).
 
 ```bash
 # Generate three-domain dev predictions (omit --checkpoint to evaluate Base R1)

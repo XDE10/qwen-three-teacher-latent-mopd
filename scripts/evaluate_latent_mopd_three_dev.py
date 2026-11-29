@@ -72,6 +72,8 @@ def main():
     checkpoint_digest = (verify_checkpoint_files(args.checkpoint, verify_optimizer=False)
                          if args.checkpoint else None)
     loaded = load_dev(args.manifest)
+    # Lock source digests at load time before generation begins.
+    source_digests = {name: sha(path) for name, (_, path, _) in loaded.items()}
     if args.output_dir.exists():
         raise FileExistsError(args.output_dir)
     tokenizer, _, _ = tokenizer_audit(args.assets)
@@ -110,7 +112,7 @@ def main():
         summary = {
             **identity,
             **summarize(kind, records),
-            'source_sha256': sha(path),
+            'source_sha256': source_digests[name],
             'rendered_prompts_sha256': prompt_digests[name],
         }
         if kind == 'code':

@@ -4,6 +4,8 @@ import hashlib
 import json
 from pathlib import Path
 
+MATH500_SHA = '4a8ada6bff87e172a59d78467764e781ae92460a4c6a3ec23f11e99ecd97c04e'
+
 OFFICIAL_CODE = {
     'humanevalplus': {'path': 'data/code_benchmarks/official/HumanEvalPlus-v0.1.10.jsonl',
                       'sha256': '42526ec0e7d5f3ee0b06d6ced98f8c8bae3d76519151bfb3d36f79010645bd7f', 'rows': 164},

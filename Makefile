@@ -42,13 +42,13 @@ audit:
 	$(PYTHON) scripts/quickstart.py --mode audit
 
 prepare:
-	$(PYTHON) scripts/quickstart.py --mode prepare
+	$(PYTHON) scripts/quickstart.py --mode prepare --manifest "$(MANIFEST)"
 
 smoke:
-	$(PYTHON) scripts/quickstart.py --mode smoke --manifest $(MANIFEST)
+	$(PYTHON) scripts/quickstart.py --mode smoke --manifest "$(MANIFEST)"
 
 train:
-	$(PYTHON) scripts/quickstart.py --mode train --manifest $(MANIFEST) --output-root $(OUTPUT_ROOT) --steps $(STEPS)
+	$(PYTHON) scripts/quickstart.py --mode train --manifest "$(MANIFEST)" --output-root "$(OUTPUT_ROOT)" --steps $(STEPS)
 
 clean:
 	rm -rf .pytest_cache build dist *.egg-info

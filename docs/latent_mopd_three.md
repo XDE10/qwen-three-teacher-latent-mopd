@@ -31,7 +31,7 @@ python scripts/quickstart.py --mode prepare
 
 ### Option B: Strict Two-Step Review & Approval
 
-> **Virtualenv note**: `scripts/quickstart.py` installs packages into `.venv` without activating your shell. Before running direct `python -m ...` commands below, activate `.venv` (`source .venv/bin/activate` on Linux/WSL/macOS, or `.venv\Scripts\activate` on Windows) or invoke `.venv/bin/python -m ...`.
+> **Virtualenv note**: `scripts/quickstart.py` installs packages into `.venv` without activating your shell. Before running direct `python -m ...` commands below, activate `.venv` (Linux/WSL/macOS: `source .venv/bin/activate`; Windows PowerShell: `.\.venv\Scripts\Activate.ps1`; Windows CMD: `.venv\Scripts\activate.bat`) or invoke `.venv/bin/python -m ...` (POSIX) / `.\.venv\Scripts\python.exe -m ...` (Windows).
 
 ```bash
 python -m src.training.latent_mopd_three audit
@@ -46,7 +46,7 @@ python -m scripts.prepare_latent_mopd_three approve \
 
 The finalized release lives at `runs/latent_mopd_three/release/manifest.json` (candidate pool of 5,952 deduplicated prompts per domain; the 62-step formal run consumes 1,984 prompts / 7,936 rollouts).
 
-- **Source verification vs. release rebuilds**: Source downloads bind local caches to `(repo, revision, path)` and enforce pinned upstream SHA-256 digests on both download and cache reuse, with connect and total transfer timeouts. Sealed releases are byte-verified against `manifest.json`; rebuilding from public sources follows the same pinned rules, though because some `reasoning-gym` generators can depend on Python hash ordering, cross-process/cross-platform byte-identical logic release rebuilds require separate verification.
+- **Source verification vs. release rebuilds**: Source downloads bind local caches to `(repo, revision, path)` and enforce pinned upstream SHA-256 digests on both download and cache reuse, with connect and total transfer timeouts; `protected_rows()` also verifies pinned `MATH-500` and EvalPlus digests before filtering. Sealed releases are byte-verified against `manifest.json`; rebuilding from public sources follows the same pinned rules, though because some `reasoning-gym` generators can depend on Python hash ordering, `write_rows()` uses platform line endings, and approval records UTC timestamps, cross-platform rebuild equivalence should be compared semantically via selected prompts, schedule order, and `prefix_sha256` rather than raw manifest file hashes.
 - **Deduplication scope**: Logic training prompts use disjoint seeds (`train`/`dev`/`test`) plus normalized exact-text deduplication against logic holdouts; Math and Code additionally run near-duplicate screening (`ProtectedIndex`) against pinned benchmark sets, scoped to this project's visible training inputs.
 
 ## 3. Smoke Run, Formal 62-Step Training & Resume
