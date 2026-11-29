@@ -100,6 +100,29 @@ def _require_pct(value, label):
         raise ValueError(f'Percentage out of [0, 100] for {label}: {value!r}')
 
 
+def _exact_mcnemar_two_sided_p(only_a, only_b):
+    total = only_a + only_b
+    if total == 0:
+        return 1.0
+    m = min(only_a, only_b)
+    tail = sum(math.comb(total, i) for i in range(m + 1))
+    return min(1.0, 2.0 * tail / (2 ** total))
+
+
+def _verify_paired_contingency(n, c60, c70, only60, only70, label):
+    if min(only60, only70) < 0:
+        raise ValueError(f'{label} discordant counts must be non-negative')
+    both_correct = c60 - only60
+    if both_correct != c70 - only70:
+        raise ValueError(f'{label} discordant pair counts do not match marginal counts')
+    both_wrong = n - both_correct - only60 - only70
+    if both_correct < 0 or both_wrong < 0:
+        raise ValueError(
+            f'{label} impossible 2x2 contingency table: '
+            f'both_correct={both_correct}, only60={only60}, only70={only70}, both_wrong={both_wrong}'
+        )
+
+
 def verify_scores_record(scores):
     """Verify closing score schema, hash formats, count bounds, and derivable internal arithmetic."""
     if scores.get('checkpoint_step') != 70 or set(scores.get('benchmarks', {})) != BENCHMARKS:
@@ -142,16 +165,19 @@ def verify_scores_record(scores):
         t60, t70 = block['truncated']['60'], block['truncated']['70']
         if not (0 <= c60 <= n and 0 <= c70 <= n and 0 <= t60 <= n and 0 <= t70 <= n):
             raise ValueError(f'dev.{block_name} counts out of [0, {n}]')
-        if c70 - c60 != block['only70'] - block['only60']:
-            raise ValueError(f'dev.{block_name} discordant pair counts do not match net delta')
+        _verify_paired_contingency(n, c60, c70, block['only60'], block['only70'], f'dev.{block_name}')
         expected_delta = 100.0 * (c70 - c60) / n
         if not math.isclose(block['delta_70_minus_60_pp'], expected_delta, abs_tol=1e-9):
             raise ValueError(f'dev.{block_name} delta_70_minus_60_pp mismatch')
         lo, hi = block['paired_bootstrap95_pp']
         if not (lo <= expected_delta + 1e-9 and expected_delta <= hi + 1e-9):
             raise ValueError(f'dev.{block_name} delta outside reported bootstrap CI')
-        if not (0.0 <= block['mcnemar_exact_two_sided_p'] <= 1.0):
-            raise ValueError(f'dev.{block_name} McNemar p-value out of [0, 1]')
+        expected_p = _exact_mcnemar_two_sided_p(block['only60'], block['only70'])
+        if not math.isclose(block['mcnemar_exact_two_sided_p'], expected_p, abs_tol=1e-9):
+            raise ValueError(
+                f'dev.{block_name} McNemar p-value mismatch: '
+                f'reported={block["mcnemar_exact_two_sided_p"]!r} vs exact={expected_p!r}'
+            )
 
     for dom in ('code_dev', 'logic_dev'):
         block = dev['code_logic_128'][dom]
@@ -160,8 +186,7 @@ def verify_scores_record(scores):
         t60, t70 = block['truncated_60'], block['truncated_70']
         if n <= 0 or not (0 <= c60 <= n and 0 <= c70 <= n and 0 <= t60 <= n and 0 <= t70 <= n):
             raise ValueError(f'dev.code_logic_128.{dom} counts out of range')
-        if c70 - c60 != block['only_70'] - block['only_60']:
-            raise ValueError(f'dev.code_logic_128.{dom} discordant counts mismatch')
+        _verify_paired_contingency(n, c60, c70, block['only_60'], block['only_70'], f'dev.code_logic_128.{dom}')
         expected_delta = 100.0 * (c70 - c60) / n
         if not math.isclose(block['delta_70_minus_60_pp'], expected_delta, abs_tol=1e-9):
             raise ValueError(f'dev.code_logic_128.{dom} delta_70_minus_60_pp mismatch')

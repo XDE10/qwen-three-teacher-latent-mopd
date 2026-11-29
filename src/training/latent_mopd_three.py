@@ -322,6 +322,10 @@ def verify_completed_pinned_checkpoints(output, pin_steps, completed, *, min_ste
     return verified
 
 
+def should_save_checkpoint(step, checkpoint_every, last, pin_steps=()):
+    return step == 1 or step % checkpoint_every == 0 or step == last or step in set(pin_steps)
+
+
 def save_checkpoint(output, student, optimizer, identity, step, keep, *, tokenizer=None, pin_steps=()):
     target = output / f'checkpoint-{step}'
     prev_config_use_cache = getattr(student.config, 'use_cache', None)
@@ -520,7 +524,7 @@ def run(args, tokenizer, tokenizer_path, audit, schedule, assets):
             print(json.dumps(record), file=log, flush=True)
             progress.event(step, domain, 'optimizer_done', **{k: v for k, v in record.items()
                                                                if k not in ('step', 'domain')})
-            if step == 1 or step % args.checkpoint_every == 0 or step == last or step in pin_steps:
+            if should_save_checkpoint(step, args.checkpoint_every, last, pin_steps):
                 progress.event(step, domain, 'checkpoint_start')
                 save_checkpoint(
                     output, student, optimizer, identity, step, args.keep_checkpoints,

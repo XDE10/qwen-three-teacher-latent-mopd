@@ -345,22 +345,40 @@ def main(argv=None):
             'suites': existing_suites,
         }
         local_dir = Path(os.path.expanduser(source))
+        mutated = False
         for suite in a.suites:
             action, expected = actions[suite]
+            prev_entry = existing_suites.get(suite)
+            has_valid_prev = isinstance(prev_entry, dict) and prev_entry.get('status') in ('scored', 'executed')
             if action == 'reuse':
                 say(f'{model}: {suite}: reused verified existing score')
                 continue
             if action == 'missing':
-                scores['suites'][suite] = {'status': 'no candidates', 'source': str(source)}
+                if has_valid_prev:
+                    say(f'{model}: {suite}: candidates missing; preserving existing verified score and marking run incomplete')
+                    status = 1
+                else:
+                    scores['suites'][suite] = {'status': 'no candidates', 'source': str(source)}
+                    mutated = True
             elif action == 'skip_no_image':
-                scores['suites'][suite] = {'status': 'skipped', 'reason': 'no EvalPlus image', 'source': str(source)}
+                if has_valid_prev:
+                    say(f'{model}: {suite}: no EvalPlus image; preserving existing verified score and marking run incomplete')
+                else:
+                    scores['suites'][suite] = {'status': 'skipped', 'reason': 'no EvalPlus image', 'source': str(source)}
+                    mutated = True
+                status = 1
             elif action == 'skip_no_dataset':
                 _, official = OFFICIAL[suite]
-                scores['suites'][suite] = {
-                    'status': 'skipped',
-                    'reason': f'{official} missing; run python -m scripts.restore_official_benchmarks',
-                    'source': str(source),
-                }
+                if has_valid_prev:
+                    say(f'{model}: {suite}: {official} missing; preserving existing verified score and marking run incomplete')
+                else:
+                    scores['suites'][suite] = {
+                        'status': 'skipped',
+                        'reason': f'{official} missing; run python -m scripts.restore_official_benchmarks',
+                        'source': str(source),
+                    }
+                    mutated = True
+                status = 1
             else:
                 candidates = copy_suite_candidate(local_dir, out / 'candidates', suite)
                 if suite == 'code_dev':
@@ -375,11 +393,13 @@ def main(argv=None):
                 entry.update(expected)
                 entry['source'] = str(source)
                 scores['suites'][suite] = entry
+                mutated = True
             say(f'{model}: {suite}: {json.dumps(scores["suites"][suite], ensure_ascii=False)[:300]}')
-            if scores['suites'][suite].get('status') == 'failed':
+            if scores['suites'][suite].get('status') in ('failed', 'executed_without_results_file'):
                 status = 1
-        (out / 'scores.json').write_text(json.dumps(scores, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        say(f'{model}: wrote {out / "scores.json"}')
+        if mutated:
+            (out / 'scores.json').write_text(json.dumps(scores, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+            say(f'{model}: wrote {out / "scores.json"}')
     return status
 
 

@@ -122,11 +122,18 @@ def check_prepare_deps(python_exe: Path) -> None:
         return
     missing_all = missing_base + missing_data
     hints = []
-    if missing_base:
+    if "torch" in missing_base:
+        hints.append(
+            f'"{python_exe}" -m pip install torch=={TORCH_VERSION} '
+            "--index-url https://download.pytorch.org/whl/cpu  "
+            "(or use --index-url https://download.pytorch.org/whl/cu128 for CUDA)"
+        )
+    non_torch_base = [m for m in missing_base if m != "torch"]
+    if non_torch_base:
         hints.append(f'"{python_exe}" -m pip install -r requirements/cpu.txt')
     if missing_data:
         pkgs = " ".join(MODULE_TO_PACKAGE.get(m, m) for m in missing_data)
-        hints.append(f'"{python_exe}" -m pip install {pkgs}  (or `"{python_exe}" -m pip install -e ".[data]" --no-deps`)')
+        hints.append(f'"{python_exe}" -m pip install {pkgs}')
     raise SystemExit(
         f"Mode `prepare` is missing required packages in {python_exe}: {', '.join(missing_all)}.\n"
         f"Install them into that environment before running `--mode prepare`:\n  "

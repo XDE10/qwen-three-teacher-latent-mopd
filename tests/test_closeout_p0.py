@@ -74,7 +74,23 @@ def test_quickstart_prepare_preflight_blocks_missing_data_deps_before_audit(monk
         quickstart.main(['--mode', 'prepare', '--use-current-python'])
     msg = str(exc.value)
     assert 'pyarrow' in msg and 'reasoning_gym' in msg
-    assert 'pip install' in msg
+    assert 'pip install pyarrow==21.0.0 reasoning-gym==0.1.19' in msg
+    assert '--no-deps' not in msg
+    assert not commands
+
+    # Also verify missing torch + transformers emits explicit torch wheel install before requirements/cpu.txt
+    monkeypatch.setattr(
+        quickstart,
+        'missing_modules',
+        lambda _exe, mods: [m for m in mods if m in ('torch', 'transformers', 'pyarrow')],
+    )
+    with pytest.raises(SystemExit) as exc2:
+        quickstart.main(['--mode', 'prepare', '--use-current-python'])
+    msg2 = str(exc2.value)
+    assert f'pip install torch=={quickstart.TORCH_VERSION}' in msg2
+    assert 'pip install -r requirements/cpu.txt' in msg2
+    assert 'pip install pyarrow==21.0.0' in msg2
+    assert msg2.index('torch==') < msg2.index('requirements/cpu.txt')
     assert not commands
 
 
@@ -298,6 +314,42 @@ def test_score_code_local_v3_incremental_reuse_and_conflict_rejection(tmp_path, 
     assert scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
                         '--evalplus-image', ep_img, '--scores-root', str(scores_root)]) == 1
 
+    # 9. Unscoreable requests (no image / missing dataset / missing candidate) must NEVER overwrite valid scores and must return non-zero
+    (out_dir / 'scores.json').write_text(json.dumps(updated_scores, indent=2) + '\n', encoding='utf-8')
+    before_bytes = (out_dir / 'scores.json').read_bytes()
+
+    # 9a. Missing --evalplus-image
+    assert scorer.main([str(cand_dir), '--suites', 'mbppplus', '--scores-root', str(scores_root)]) == 1
+    assert (out_dir / 'scores.json').read_bytes() == before_bytes
+
+    # 9b. Missing official dataset file
+    official_mbpp.unlink()
+    assert scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
+                        '--evalplus-image', ep_img, '--scores-root', str(scores_root)]) == 1
+    assert (out_dir / 'scores.json').read_bytes() == before_bytes
+    official_mbpp.write_text('{"task_id": "Mbpp/1"}\n{"task_id": "Mbpp/2"}\n', encoding='utf-8')
+
+    # 9c. Missing candidate file alongside an already-scored suite
+    saved_cand = (cand_dir / 'mbppplus.candidates.jsonl').read_text(encoding='utf-8')
+    (cand_dir / 'mbppplus.candidates.jsonl').unlink()
+    assert scorer.main([str(cand_dir), '--suites', 'code_dev', 'mbppplus', '--code-image', code_img,
+                        '--evalplus-image', ep_img, '--scores-root', str(scores_root)]) == 1
+    assert (out_dir / 'scores.json').read_bytes() == before_bytes
+    (cand_dir / 'mbppplus.candidates.jsonl').write_text(saved_cand, encoding='utf-8')
+
+    # 10. Container execution without results file must return non-zero exit code
+    monkeypatch.setattr(
+        scorer,
+        'score_evalplus',
+        lambda suite, candidates, out, image, samples_per_task=1, root=fake_root: {
+            'status': 'executed_without_results_file',
+            'image_id': image,
+            'samples_per_task': samples_per_task,
+        },
+    )
+    assert scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
+                        '--evalplus-image', ep_img, '--scores-root', str(scores_root), '--force']) == 1
+
 
 # ---------------------------------------------------------------------------
 # P0-3 & P0-4: Checkpoint pin-steps, fallback ordering & self-contained export
@@ -330,6 +382,7 @@ def test_checkpoint_pin_steps_segmented_continuation_and_fallback_ordering(tmp_p
         latest_resumable_checkpoint,
         parse_pin_steps,
         save_checkpoint,
+        should_save_checkpoint,
         validate_pin_steps,
         verify_checkpoint_files,
         verify_completed_pinned_checkpoints,
@@ -341,6 +394,11 @@ def test_checkpoint_pin_steps_segmented_continuation_and_fallback_ordering(tmp_p
     with pytest.raises(ValueError, match='within'):
         validate_pin_steps((62,), min_step=63, max_step=80)
 
+    # Non-periodic pin step (68 with checkpoint_every=5) must trigger save predicate
+    assert should_save_checkpoint(68, checkpoint_every=5, last=80, pin_steps=(68, 70)) is True
+    assert should_save_checkpoint(67, checkpoint_every=5, last=80, pin_steps=(68, 70)) is False
+    assert should_save_checkpoint(70, checkpoint_every=5, last=80, pin_steps=()) is True
+
     cfg = Qwen2Config(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
                       num_attention_heads=2, num_key_value_heads=1, pad_token_id=0, eos_token_id=1)
     model = Qwen2ForCausalLM(cfg)
@@ -348,20 +406,24 @@ def test_checkpoint_pin_steps_segmented_continuation_and_fallback_ordering(tmp_p
     identity = {'schema': VERSION, 'hard': {'variant': 'latent'}, 'soft': {}}
     prepare_output(tmp_path, identity)
 
-    # Segment 1: 65 -> 70 with --pin-steps 70
-    save_checkpoint(tmp_path, model, optim, identity, 65, keep=2, pin_steps=(70,))
-    save_checkpoint(tmp_path, model, optim, identity, 70, keep=2, pin_steps=(70,))
-    assert sorted(p.name for p in tmp_path.glob('checkpoint-*')) == ['checkpoint-65', 'checkpoint-70']
+    # Segment 1: 63..70 using real should_save_checkpoint predicate with non-periodic pin 68 + periodic pin 70
+    pins = (68, 70)
+    for step in range(63, 71):
+        if should_save_checkpoint(step, checkpoint_every=5, last=70, pin_steps=pins):
+            save_checkpoint(tmp_path, model, optim, identity, step, keep=2, pin_steps=pins)
+    assert sorted(p.name for p in tmp_path.glob('checkpoint-*')) == ['checkpoint-68', 'checkpoint-70']
 
-    # Segment 2: re-pass --pin-steps 70, verify completed pin 70, continue 75 -> 80
+    # Segment 2: re-pass pins, verify completed pins (68, 70), continue 71..80
     selected, saved = latest_resumable_checkpoint(tmp_path, identity)
     assert selected.name == 'checkpoint-70' and saved['step'] == 70
-    verify_completed_pinned_checkpoints(tmp_path, (70,), completed=70, min_step=63)
-    save_checkpoint(tmp_path, model, optim, identity, 75, keep=2, pin_steps=(70,))
-    save_checkpoint(tmp_path, model, optim, identity, 80, keep=2, pin_steps=(70,))
+    verify_completed_pinned_checkpoints(tmp_path, pins, completed=70, min_step=63)
+    for step in range(71, 81):
+        if should_save_checkpoint(step, checkpoint_every=5, last=80, pin_steps=pins):
+            save_checkpoint(tmp_path, model, optim, identity, step, keep=2, pin_steps=pins)
 
     remaining = sorted(p.name for p in tmp_path.glob('checkpoint-*'))
-    assert remaining == ['checkpoint-70', 'checkpoint-75', 'checkpoint-80']
+    assert remaining == ['checkpoint-68', 'checkpoint-70', 'checkpoint-75', 'checkpoint-80']
+    verify_checkpoint_files(tmp_path / 'checkpoint-68')
     verify_checkpoint_files(tmp_path / 'checkpoint-70')
 
     # Retroactive pin on an already-pruned step (65) must fail before continuing
@@ -375,9 +437,9 @@ def test_checkpoint_pin_steps_segmented_continuation_and_fallback_ordering(tmp_p
     assert fallback_path.name == 'checkpoint-70' and fallback_saved['step'] == 70
     verify_completed_pinned_checkpoints(tmp_path, (70, 75), completed=fallback_saved['step'], min_step=63)
     prepare_output(tmp_path, identity, resume_step=70, policy='archive_future_v2')
-    assert sorted(p.name for p in tmp_path.glob('checkpoint-*')) == ['checkpoint-70']
-    save_checkpoint(tmp_path, model, optim, identity, 75, keep=2, pin_steps=(70, 75))
-    assert sorted(p.name for p in tmp_path.glob('checkpoint-*')) == ['checkpoint-70', 'checkpoint-75']
+    assert sorted(p.name for p in tmp_path.glob('checkpoint-*')) == ['checkpoint-68', 'checkpoint-70']
+    save_checkpoint(tmp_path, model, optim, identity, 75, keep=2, pin_steps=(68, 70, 75))
+    assert sorted(p.name for p in tmp_path.glob('checkpoint-*')) == ['checkpoint-68', 'checkpoint-70', 'checkpoint-75']
     verify_checkpoint_files(tmp_path / 'checkpoint-75')
 
 
@@ -469,3 +531,16 @@ def test_verify_scores_record_passes_repo_scores_and_rejects_tampering():
     bad_gym['benchmarks']['gym']['local_fixture']['partial_credit_pp'] = 1.0
     with pytest.raises(ValueError, match='full\\+partial'):
         verify_scores_record(bad_gym)
+
+    # Impossible 2x2 contingency table (both_wrong < 0 even though net delta matches)
+    bad_table = copy.deepcopy(scores)
+    bad_table['dev']['math_256_reviewed']['only60'] = 100
+    bad_table['dev']['math_256_reviewed']['only70'] = 113
+    with pytest.raises(ValueError, match='impossible 2x2 contingency table'):
+        verify_scores_record(bad_table)
+
+    # Tampered McNemar exact two-sided p-value (still inside [0, 1] but wrong)
+    bad_p = copy.deepcopy(scores)
+    bad_p['dev']['math_256_reviewed']['mcnemar_exact_two_sided_p'] = 0.05
+    with pytest.raises(ValueError, match='McNemar p-value mismatch'):
+        verify_scores_record(bad_p)

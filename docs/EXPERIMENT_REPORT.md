@@ -78,7 +78,7 @@ Implemented in `src/losses/latent_opd.py`:
 
 - **32-item/domain initial screen**: Step 60 = **72.92%**, Step 70 = **72.92%** (fewer truncations: 1/8/2 vs. 2/8/3), Step 80 = 68.75%.
 - **Expanded paired comparison (Step 60 vs. Step 70)**:
-  - `math_dev` (256 items): **224/256 (87.50%, 20 truncated)** vs. 211/256 (82.42%, 34 truncated) — **+5.08 pp**, 95% bootstrap `[+0.78, +9.38]`, McNemar exact $p = 0.0410$. On the 215 jointly completed items, accuracy was **206/215 vs. 204/215** (+0.93 pp, McNemar $p = 0.7539$), showing that reduced truncation accounts for most of the gain.
+  - `math_dev` (256 items): **224/256 (87.50%, 20 truncated)** vs. 211/256 (82.42%, 34 truncated) — **+5.08 pp**, 95% bootstrap `[+0.78, +9.38]`, McNemar exact $p = 0.0410$. On the 215 jointly completed items, accuracy was **206/215 vs. 204/215** (+0.93 pp, McNemar $p = 0.7539$).
   - `code_dev` (128 items): 72/128 vs. 73/128 (−0.78 pp, 95% CI `[-8.59, +7.03]`).
   - `logic_dev` (128 items): 81/128 vs. 83/128 (−1.56 pp, 95% CI `[-9.38, +6.25]`, truncations 9 vs. 14).
 - **Decision**: Select **Step 70** for nine-benchmark final evaluation (within-run dev selection evidence, driven mainly by `math_dev` and lower truncation).
@@ -118,7 +118,7 @@ See `reports/latent_mopd_three_closeout_20261121/scores.json` for complete denom
 ## 6. Key Engineering Lessons
 
 1. **Single-GPU 16K Memory Discipline**: Keeping FP32 student master weights with BF16 CUDA autocast and BF16 frozen teachers, separating rollout (`rollout_batch=4`) from chunked `fp32` logit scoring (`LOGIT_ROWS=256`), packing within worker boundaries (`PACK_TOKENS=24576`), non-reentrant activation checkpointing, and releasing rollout allocator cache between rollout and scoring prevented 96 GB OOMs across 80 full steps.
-2. **Atomic Checkpoint Sealing & Pinning**: Persisting self-contained student exports (`student/` with tokenizer + `use_cache=True`) alongside full AdamW state, Python/NumPy/Torch/CUDA RNGs, and SHA-256 manifests enabled lossless cold recovery after interruptions; explicit `--pin-steps` prevents rolling cleanup from deleting selection checkpoints such as Step 70 during `62 -> 80` continuation.
+2. **Atomic Checkpoint Sealing & Pinning**: Historical runs persisted student weights, full AdamW state, Python/NumPy/Torch/CUDA RNGs, and SHA-256 manifests for cold recovery after interruptions. In the current closeout codebase (verified by offline CPU regressions), checkpoint export additionally bundles the student tokenizer with `use_cache=True` and supports `--pin-steps` so rolling cleanup preserves selection checkpoints such as Step 70 during `62 -> 80` continuation.
 3. **Evaluation Prompt & Sandbox Rigor**: MBPP rose from 16.40% to 70.90% on identical Step-70 weights once reasoning output formatting and function extraction matched EvalPlus 0.3.1, underscoring the need to version prompts, extractors, candidate digests, and Docker images alongside scores.
 
 ---
