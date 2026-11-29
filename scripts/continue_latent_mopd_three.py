@@ -92,6 +92,31 @@ def derive_hard(parent_hard, child_hard, lineage, output, target=DEFAULT_TARGET)
     return result
 
 
+def parse_pin_steps(values):
+    """Parse space- or comma-separated step numbers into a sorted unique tuple (pure stdlib)."""
+    if not values:
+        return ()
+    if isinstance(values, (int, str)):
+        values = [values]
+    parsed = set()
+    for item in values:
+        if isinstance(item, bool):
+            raise ValueError('Pin step must be an integer')
+        if isinstance(item, int):
+            if item < 1:
+                raise ValueError(f'Pin step must be positive, got {item}')
+            parsed.add(item)
+            continue
+        for token in str(item).split(','):
+            token = token.strip()
+            if not token:
+                continue
+            if not token.isdigit() or int(token) < 1:
+                raise ValueError(f'Invalid pin step {token!r}; expected positive integer')
+            parsed.add(int(token))
+    return tuple(sorted(parsed))
+
+
 def segment_stops(parent_step, stop, checkpoint_every):
     """Fixed-budget save boundaries."""
     if checkpoint_every < 1 or stop <= parent_step:
@@ -116,6 +141,10 @@ def main(argv=None):
     parser.add_argument('--target-step', type=int, default=DEFAULT_TARGET)
     parser.add_argument('--stop-at-step', type=int)
     parser.add_argument('--checkpoint-every', type=int, default=5)
+    parser.add_argument('--keep-checkpoints', type=int, default=2,
+                        help='Number of latest sealed checkpoints to keep in rolling cleanup (default: 2)')
+    parser.add_argument('--pin-steps', nargs='*', default=[],
+                        help='Child step numbers to force-save and protect from rolling cleanup (comma or space separated)')
     parser.add_argument('--model-drive',
                         default=os.environ.get('LATENT_MOPD_MODEL_MIRROR', os.environ.get('OPD_MODEL_DRIVE', '')),
                         help='Optional rclone remote mirror for pinned weights (empty = Hugging Face)')
@@ -125,6 +154,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.checkpoint_every < 1:
         parser.error('Checkpoint interval must be positive')
+    if args.keep_checkpoints < 1:
+        parser.error('--keep-checkpoints must be positive')
+    try:
+        pin_steps = parse_pin_steps(args.pin_steps)
+    except ValueError as error:
+        parser.error(str(error))
     root = args.project_root.resolve()
     manifest = args.manifest if args.manifest.is_absolute() else (root / args.manifest)
     plan = make_plan(manifest, args.target_step)
@@ -151,6 +186,9 @@ def main(argv=None):
     parent_step = int(label)
     if not parent_step < stop <= args.target_step:
         parser.error('Explicit target and stop must be beyond the completed parent step')
+    for step in pin_steps:
+        if not (parent_step < step <= args.target_step):
+            parser.error(f'Pinned step {step} must be within ({parent_step}, {args.target_step}]')
     output = args.output_root.resolve() / 'latent_mopd_three_latent'
     if output.is_relative_to(parent_path.parent) or parent_path.parent.is_relative_to(output):
         parser.error('Derived output must be independent of the parent checkpoint directory')
@@ -245,6 +283,7 @@ def main(argv=None):
         _, resumed = original_latest(output, expected)
         completed = resumed['step']
         del resumed
+        trainer.verify_completed_pinned_checkpoints(output, pin_steps, completed, min_step=parent_step + 1)
     if completed > stop:
         raise ValueError('The derived run has already passed the requested stop')
 
@@ -253,7 +292,8 @@ def main(argv=None):
         seed=cfg['seed'], steps=args.target_step, prompts=cfg['prompts'],
         responses=cfg['responses'], rollout_batch=cfg['rollout_batch'],
         max_new_tokens=cfg['max_new_tokens'], model_drive=args.model_drive,
-        resume=True, stop_at_step=stop, checkpoint_every=args.checkpoint_every, keep_checkpoints=2,
+        resume=True, stop_at_step=stop, checkpoint_every=args.checkpoint_every,
+        keep_checkpoints=args.keep_checkpoints, pin_steps=pin_steps, pin_min_step=parent_step + 1,
     )
     for boundary in segment_stops(completed, stop, args.checkpoint_every) if completed < stop else []:
         run_args.stop_at_step = boundary

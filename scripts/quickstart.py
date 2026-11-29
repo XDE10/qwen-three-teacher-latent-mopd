@@ -29,6 +29,16 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_VENV = ROOT / ".venv"
 DEFAULT_MANIFEST = ROOT / "runs" / "latent_mopd_three" / "release" / "manifest.json"
 TORCH_VERSION = "2.8.0"
+MIN_PYTHON = (3, 11)
+MAX_PYTHON_EXCLUSIVE = (3, 14)
+CORE_MODULES = ("torch", "transformers", "peft", "pytest", "math_verify")
+PREPARE_BASE_MODULES = ("torch", "transformers", "peft", "math_verify")
+PREPARE_DATA_MODULES = ("pyarrow", "reasoning_gym")
+MODULE_TO_PACKAGE = {
+    "math_verify": "math-verify[antlr4_13_2]==0.9.0",
+    "pyarrow": "pyarrow==21.0.0",
+    "reasoning_gym": "reasoning-gym==0.1.19",
+}
 
 
 def log(msg: str) -> None:
@@ -49,15 +59,79 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> None:
     subprocess.run(cmd, cwd=ROOT, env=merged, check=True)
 
 
-def has_core_deps(python_exe: Path) -> bool:
-    code = "import torch, transformers, peft, pytest, math_verify"
+def probe_python_version(python_exe: Path) -> tuple[int, int, int]:
+    if python_exe.resolve() == Path(sys.executable).resolve():
+        return (sys.version_info.major, sys.version_info.minor, sys.version_info.micro)
     res = subprocess.run(
-        [str(python_exe), "-c", code],
+        [str(python_exe), "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')"],
         cwd=ROOT,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-    return res.returncode == 0
+    if res.returncode != 0:
+        raise SystemExit(f"Failed to query Python version for {python_exe}: {res.stderr.strip() or res.stdout.strip()}")
+    parts = res.stdout.strip().split(".")
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+
+def check_python_version(python_exe: Path, *, label: str, venv_dir: Path | None = None) -> tuple[int, int, int]:
+    version = probe_python_version(python_exe)
+    if not (MIN_PYTHON <= version[:2] < MAX_PYTHON_EXCLUSIVE):
+        ver_str = ".".join(str(x) for x in version)
+        hint = (
+            f"Remove or replace {venv_dir} using Python 3.11/3.12 (e.g. `rm -rf {venv_dir}`), "
+            f"pass `--venv <new_path>`, or pass `--use-current-python`."
+            if venv_dir is not None
+            else "Run quickstart with a Python 3.11, 3.12, or 3.13 interpreter (3.12 recommended)."
+        )
+        raise SystemExit(
+            f"Unsupported Python version {ver_str} for {label} ({python_exe}). "
+            f"This project requires Python >=3.11,<3.14 (reasoning-gym==0.1.19 requires >=3.11). {hint}"
+        )
+    return version
+
+
+def missing_modules(python_exe: Path, modules: tuple[str, ...]) -> list[str]:
+    script = (
+        "import importlib.util, json, sys; "
+        "mods = sys.argv[1:]; "
+        "print(json.dumps([m for m in mods if importlib.util.find_spec(m) is None]))"
+    )
+    res = subprocess.run(
+        [str(python_exe), "-c", script, *modules],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if res.returncode != 0:
+        return list(modules)
+    import json
+    return json.loads(res.stdout.strip() or "[]")
+
+
+def has_core_deps(python_exe: Path) -> bool:
+    return not missing_modules(python_exe, CORE_MODULES)
+
+
+def check_prepare_deps(python_exe: Path) -> None:
+    missing_base = missing_modules(python_exe, PREPARE_BASE_MODULES)
+    missing_data = missing_modules(python_exe, PREPARE_DATA_MODULES)
+    if not missing_base and not missing_data:
+        return
+    missing_all = missing_base + missing_data
+    hints = []
+    if missing_base:
+        hints.append(f'"{python_exe}" -m pip install -r requirements/cpu.txt')
+    if missing_data:
+        pkgs = " ".join(MODULE_TO_PACKAGE.get(m, m) for m in missing_data)
+        hints.append(f'"{python_exe}" -m pip install {pkgs}  (or `"{python_exe}" -m pip install -e ".[data]" --no-deps`)')
+    raise SystemExit(
+        f"Mode `prepare` is missing required packages in {python_exe}: {', '.join(missing_all)}.\n"
+        f"Install them into that environment before running `--mode prepare`:\n  "
+        + "\n  ".join(hints)
+    )
 
 
 def ensure_venv(venv_dir: Path) -> Path:
@@ -65,6 +139,7 @@ def ensure_venv(venv_dir: Path) -> Path:
     if not py.is_file():
         log(f"Creating virtual environment at {venv_dir} ...")
         run_cmd([sys.executable, "-m", "venv", str(venv_dir)])
+    check_python_version(py, label="selected virtual environment", venv_dir=venv_dir)
     return py
 
 
@@ -84,7 +159,9 @@ def install_deps(python_exe: Path, device: str, cuda_tag: str, skip_torch: bool 
 
 def resolve_python(args: argparse.Namespace, device: str) -> Path:
     if args.use_current_python:
-        return Path(sys.executable)
+        py = Path(sys.executable)
+        check_python_version(py, label="selected current interpreter")
+        return py
     if args.mode in ("demo", "test", "verify") and has_core_deps(Path(sys.executable)) and not args.force_venv:
         log(f"Using current Python environment with core deps already installed: {sys.executable}")
         return Path(sys.executable)
@@ -123,8 +200,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--steps", type=int, default=62, help="Training steps for --mode train (default: 62)")
     args = parser.parse_args(argv)
 
+    check_python_version(Path(sys.executable), label="launching interpreter")
     device = "cuda" if args.mode in ("install-cuda", "cuda-check", "smoke", "train") else "cpu"
     py = resolve_python(args, device=device)
+    check_python_version(
+        py,
+        label="selected interpreter",
+        venv_dir=None if py.resolve() == Path(sys.executable).resolve() else args.venv,
+    )
     omp_env = {"OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "2")}
 
     if args.mode in ("install-cpu", "install-cuda"):
@@ -165,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "prepare":
+        check_prepare_deps(py)
         run_cmd([str(py), "-m", "src.training.latent_mopd_three", "audit"])
         run_cmd([str(py), "-m", "scripts.restore_official_benchmarks"])
         run_cmd([str(py), "-m", "scripts.prepare_latent_mopd_three", "auto"])

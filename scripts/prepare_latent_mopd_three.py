@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from collections import Counter
@@ -66,12 +67,23 @@ def content_hash(path):
         return hashlib.file_digest(file, 'sha256').hexdigest()
 
 
+DEFAULT_HF_ENDPOINT = 'https://huggingface.co'
+
+
+def hf_dataset_url(repo, revision, relative, endpoint=None):
+    base = endpoint if endpoint is not None else os.environ.get('HF_ENDPOINT', DEFAULT_HF_ENDPOINT)
+    base = (base or DEFAULT_HF_ENDPOINT).strip().rstrip('/')
+    if not base:
+        base = DEFAULT_HF_ENDPOINT
+    return f'{base}/datasets/{repo}/resolve/{revision}/{relative}'
+
+
 def fetch(root, dataset, relative, local=None):
     repo, revision = DATASETS[dataset]
     path = root / (local or f'{dataset}-{Path(relative).name}')
     if not path.exists():
         partial = path.with_suffix(path.suffix + '.part')
-        url = f'https://huggingface.co/datasets/{repo}/resolve/{revision}/{relative}'
+        url = hf_dataset_url(repo, revision, relative)
         subprocess.run(['curl', '--fail', '--location', '--silent', '--show-error', '--retry', '4',
                         '--retry-all-errors', '--connect-timeout', '20', '-o', str(partial), url], check=True)
         partial.rename(path)

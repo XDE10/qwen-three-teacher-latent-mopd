@@ -43,7 +43,7 @@ Implemented in `src/losses/latent_opd.py`:
    - Global steps `1–3`: pure latent alignment ($w_{\text{latent}}=1.0, w_{\text{token}}=0.0$).
    - Global steps `4–30`: linear crossfade.
    - Global steps `31+`: pure Top-16 token objective ($w_{\text{token}}=1.0, w_{\text{latent}}=0.0$).
-5. **Single-GPU Gradient Accumulation**: 32 prompts × 4 responses = 128 responses per step, dynamically packed under `PACK_TOKENS = 24576`, weighted by microbatch response count, with a single full-parameter AdamW update (`lr = 1e-5`) per step.
+5. **Single-GPU Precision, Hidden-State Extraction & Gradient Accumulation**: The trainable student holds **FP32 master parameters** with **BF16 CUDA autocast** during rollout/scoring/backward, while the three frozen teachers load directly in **BF16**. For latent supervision (`rep_weight > 0`), Qwen2 forward requests `output_hidden_states=True` and slices the final 3 states (ending at the pre-LM-head RMSNorm output). Each step generates 32 prompts × 4 responses = 128 responses, packs them within 16-response logical worker boundaries under `PACK_TOKENS = 24576`, weights microbatches by response fraction, and executes one fused AdamW update (`lr = 1e-5`).
 
 ---
 
@@ -78,10 +78,10 @@ Implemented in `src/losses/latent_opd.py`:
 
 - **32-item/domain initial screen**: Step 60 = **72.92%**, Step 70 = **72.92%** (fewer truncations: 1/8/2 vs. 2/8/3), Step 80 = 68.75%.
 - **Expanded paired comparison (Step 60 vs. Step 70)**:
-  - `math_dev` (256 items): **224/256 (87.50%, 20 truncated)** vs. 211/256 (82.42%, 34 truncated) — **+5.08 pp**, 95% bootstrap `[+0.78, +9.38]`, McNemar exact $p = 0.0410$.
+  - `math_dev` (256 items): **224/256 (87.50%, 20 truncated)** vs. 211/256 (82.42%, 34 truncated) — **+5.08 pp**, 95% bootstrap `[+0.78, +9.38]`, McNemar exact $p = 0.0410$. On the 215 jointly completed items, accuracy was **206/215 vs. 204/215** (+0.93 pp, McNemar $p = 0.7539$), showing that reduced truncation accounts for most of the gain.
   - `code_dev` (128 items): 72/128 vs. 73/128 (−0.78 pp, 95% CI `[-8.59, +7.03]`).
   - `logic_dev` (128 items): 81/128 vs. 83/128 (−1.56 pp, 95% CI `[-9.38, +6.25]`, truncations 9 vs. 14).
-- **Decision**: Select **Step 70** for nine-benchmark final evaluation.
+- **Decision**: Select **Step 70** for nine-benchmark final evaluation (within-run dev selection evidence, driven mainly by `math_dev` and lower truncation).
 
 ### 4.3 Nine-Benchmark Final Evaluation (Step 70 vs. Paper Table 1)
 
@@ -117,6 +117,15 @@ See `reports/latent_mopd_three_closeout_20261121/scores.json` for complete denom
 
 ## 6. Key Engineering Lessons
 
-1. **Single-GPU 16K Memory Discipline**: Separating rollout (`rollout_batch=4`) from chunked `fp32` logit scoring (`LOGIT_ROWS=256`), token packing (`PACK_TOKENS=24576`), non-reentrant activation checkpointing, and cache cleanup between rollout and scoring prevented 96 GB OOMs across 80 full steps.
-2. **Atomic Checkpoint Sealing**: Persisting student weights + full AdamW state + Python/NumPy/Torch/CUDA RNGs + SHA-256 manifest enabled lossless cold recovery after interruptions.
-3. **Evaluation Prompt & Sandbox Rigor**: MBPP rose from 16.40% to 70.90% on identical Step-70 weights once reasoning output formatting and function extraction matched EvalPlus 0.3.1, underscoring the need to version prompts, extractors, and Docker images alongside scores.
+1. **Single-GPU 16K Memory Discipline**: Keeping FP32 student master weights with BF16 CUDA autocast and BF16 frozen teachers, separating rollout (`rollout_batch=4`) from chunked `fp32` logit scoring (`LOGIT_ROWS=256`), packing within worker boundaries (`PACK_TOKENS=24576`), non-reentrant activation checkpointing, and releasing rollout allocator cache between rollout and scoring prevented 96 GB OOMs across 80 full steps.
+2. **Atomic Checkpoint Sealing & Pinning**: Persisting self-contained student exports (`student/` with tokenizer + `use_cache=True`) alongside full AdamW state, Python/NumPy/Torch/CUDA RNGs, and SHA-256 manifests enabled lossless cold recovery after interruptions; explicit `--pin-steps` prevents rolling cleanup from deleting selection checkpoints such as Step 70 during `62 -> 80` continuation.
+3. **Evaluation Prompt & Sandbox Rigor**: MBPP rose from 16.40% to 70.90% on identical Step-70 weights once reasoning output formatting and function extraction matched EvalPlus 0.3.1, underscoring the need to version prompts, extractors, candidate digests, and Docker images alongside scores.
+
+---
+
+## 7. Evidence Boundaries & Planned Follow-Ups (P1)
+
+- **Cross-source comparison & causal attribution**: Table 4.3 compares local Step 70 against published paper Base and Step 62 references; a matched-protocol local three-teacher `Base` vs. `token-only` vs. `last-3 latent` ablation was not executed, so this report does not claim isolated causal attribution of the latent channel in the three-teacher setting.
+- **Audit & benchmark boundaries**: The public repository verifies `scores.json` schema and internal arithmetic and provides runnable dev/Docker scoring pipelines, but does not ship an external nine-benchmark inference harness; the archived local Step 70 weight copy lacks its original sealed `checkpoint_manifest.json`. Reasoning Gym uses a local 925-item rebuild (`621/925` full credit + `3.39 pp` partial credit), and MuSR diagnostic retest re-ran 250 object-placement items while reusing 500 original outputs.
+- **Planned research follow-ups (P1)**: (1) Same-protocol local comparison of `Base`, three-teacher `token-only`, and `last-3 latent` at both **Step 62** and **Step 70**; (2) MBPP `2x2` (original/adjusted prompt × original/adjusted extractor) reusing one generation per prompt; (3) Optional full nine-benchmark replay on newly sealed checkpoints depending on release goals and GPU budget.
+- **Planned engineering follow-up (P1)**: Portable cross-machine `run_identity` with explicit path mapping and verification.

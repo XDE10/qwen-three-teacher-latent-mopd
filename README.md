@@ -7,7 +7,7 @@
 **English** | [简体中文](README_ZH.md)
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.10--3.13-green.svg)](pyproject.toml)
+[![Python](https://img.shields.io/badge/Python-3.11--3.13-green.svg)](pyproject.toml)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.8.0-ee4c2c.svg)](requirements/cuda.txt)
 [![Paper](https://img.shields.io/badge/arXiv-2610.02381-b31b1b.svg)](https://arxiv.org/html/2610.02381v1)
 
@@ -35,10 +35,10 @@ flowchart LR
 
 | Role | Hugging Face Model | Pinned Revision |
 | :--- | :--- | :--- |
-| **Student** (Full-Param BF16) | `deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B` | `ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562` |
-| **Math Teacher** (Frozen) | `hbx/JustRL-DeepSeek-1.5B` | `0637e4096c789c67f9eecbe8355e0bdeddede1c2` |
-| **Code Teacher** (Frozen) | `Fate-Zero/Archer2.0-Code-1.5B-Preview` | `db1e1ff9f3c36f7177f3896358ce26edeb62ce56` |
-| **Logic Teacher** (Frozen) | `nvidia/Nemotron-Research-Reasoning-Qwen-1.5B` | `a8e647c7a46f04e84ce732d6fa3fa627ba343b8d` |
+| **Student** (FP32 params + BF16 CUDA autocast) | `deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B` | `ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562` |
+| **Math Teacher** (Frozen BF16) | `hbx/JustRL-DeepSeek-1.5B` | `0637e4096c789c67f9eecbe8355e0bdeddede1c2` |
+| **Code Teacher** (Frozen BF16) | `Fate-Zero/Archer2.0-Code-1.5B-Preview` | `db1e1ff9f3c36f7177f3896358ce26edeb62ce56` |
+| **Logic Teacher** (Frozen BF16) | `nvidia/Nemotron-Research-Reasoning-Qwen-1.5B` | `a8e647c7a46f04e84ce732d6fa3fa627ba343b8d` |
 
 ---
 
@@ -108,7 +108,7 @@ python scripts/quickstart.py --mode smoke
 python scripts/quickstart.py --mode train
 ```
 
-To resume an interrupted run in the same output directory, append `--resume` to `python -m src.training.latent_mopd_three latent ...`. To extend a completed checkpoint into a new derived budget (e.g., `62 -> 80` steps without mutating the parent checkpoint), use [`scripts/continue_latent_mopd_three.py`](scripts/continue_latent_mopd_three.py) (see [docs/latent_mopd_three_continuation.md](docs/latent_mopd_three_continuation.md)).
+To resume an interrupted run in the same output directory, append `--resume` to `python -m src.training.latent_mopd_three latent ...`. To extend a completed checkpoint into a new derived budget (e.g., `62 -> 80` steps without mutating the parent checkpoint), use [`scripts/continue_latent_mopd_three.py`](scripts/continue_latent_mopd_three.py) with `--pin-steps 70` to protect Step 70 from rolling cleanup (or `--stop-at-step 70` to stop directly at Step 70; see [docs/latent_mopd_three_continuation.md](docs/latent_mopd_three_continuation.md)).
 
 ### 4. Dev Evaluation & Docker Sandboxed Code Scoring
 
@@ -150,6 +150,12 @@ All scores below compare **published paper baselines** ([Table 1](https://arxiv.
 
 - Full machine-readable scores, denominators, sampling hyperparameters, and retest notes: [reports/latent_mopd_three_closeout_20261121/README.md](reports/latent_mopd_three_closeout_20261121/README.md) & [scores.json](reports/latent_mopd_three_closeout_20261121/scores.json).
 - Comprehensive architecture, math derivations, and full multi-stage experiment report (including historical OPD-v3 dual-teacher ablations): [docs/EXPERIMENT_REPORT.md](docs/EXPERIMENT_REPORT.md).
+
+### Evidence Scope, Limitations & Planned Follow-Ups
+
+- **Executable scope vs. historical closeout records**: This public repository provides end-to-end runnable pipelines for data preparation, single-GPU training/continuation, three-domain dev evaluation, and Docker-sandboxed scoring (`code_dev` and external EvalPlus candidates, single- or multi-sample). The nine-benchmark Step 70 numbers above are **historical closeout records** verified by schema/arithmetic checks and recorded receipt hashes; the repository does not bundle an external nine-benchmark inference harness, and the archived local Step 70 weight copy lacks its original sealed `checkpoint_manifest.json` (so third-party weight-to-score hash chain verification remains an explicit audit gap).
+- **Attribution & selection boundaries**: Paper Base and Paper Step 62 are cross-source published references; a matched-protocol local three-teacher `Base` vs. `token-only` vs. `last-3 latent` ablation was not run, so these results demonstrate single-GPU reproduction reaching paper-comparable levels rather than isolated causal attribution of the latent channel. Step 70 selection over Step 60 was driven primarily by `math_dev` (`211/256 -> 224/256`, truncations `34 -> 20`; jointly completed items `204/215 -> 206/215`), while `code_dev` and `logic_dev` paired intervals crossed zero. Reasoning Gym (`70.52%`) uses a local 925-item rebuild (621/925 full credit + 3.39 pp partial credit), and MBPP/MBPP+ show high sensitivity to reasoning prompt/extraction protocol.
+- **Planned follow-ups (P1)**: (1) Research: matched-protocol local `Base` vs. `token-only` vs. `last-3` at Steps 62 and 70, plus an MBPP `2x2` (prompt × extractor) diagnostic reusing one generation per prompt, and optional full nine-benchmark replay on newly sealed checkpoints; (2) Engineering: portable cross-machine run identity with explicit path remapping and verification.
 
 ---
 

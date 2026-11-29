@@ -1,0 +1,470 @@
+"""CPU regression tests for P0 closeout invariants (Quickstart, EvalPlus multi-sample, pin-steps, self-contained export, verifier)."""
+
+import copy
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+
+# ---------------------------------------------------------------------------
+# P0-1: Python >=3.11,<3.14, Quickstart preflight, and HF_ENDPOINT
+# ---------------------------------------------------------------------------
+
+
+def test_hf_dataset_url_respects_endpoint_and_preserves_revision(monkeypatch):
+    from scripts.prepare_latent_mopd_three import hf_dataset_url
+
+    monkeypatch.delenv('HF_ENDPOINT', raising=False)
+    default_url = hf_dataset_url('math-ai/aime24', 'rev123', 'test.parquet')
+    assert default_url == 'https://huggingface.co/datasets/math-ai/aime24/resolve/rev123/test.parquet'
+
+    monkeypatch.setenv('HF_ENDPOINT', 'https://hf-mirror.com/')
+    mirror_url = hf_dataset_url('math-ai/aime24', 'rev123', 'test.parquet')
+    assert mirror_url == 'https://hf-mirror.com/datasets/math-ai/aime24/resolve/rev123/test.parquet'
+
+
+def test_quickstart_rejects_stale_python310_venv_before_install(tmp_path, monkeypatch):
+    from scripts import quickstart
+
+    venv = tmp_path / '.venv'
+    py = quickstart.venv_python(venv)
+    py.parent.mkdir(parents=True)
+    py.write_text('', encoding='utf-8')
+
+    install_called = []
+    monkeypatch.setattr(quickstart, 'install_deps', lambda *a, **kw: install_called.append(True))
+    monkeypatch.setattr(
+        quickstart,
+        'probe_python_version',
+        lambda exe: (3, 10, 14) if Path(exe) == py else (3, 12, 4),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        quickstart.main(['--mode', 'install-cpu', '--venv', str(venv)])
+    msg = str(exc.value)
+    assert '3.10.14' in msg
+    assert str(venv) in msg
+    assert '>=3.11,<3.14' in msg
+    assert not install_called
+
+
+def test_quickstart_rejects_python_upper_bound(monkeypatch):
+    from scripts import quickstart
+
+    monkeypatch.setattr(quickstart, 'probe_python_version', lambda _exe: (3, 14, 0))
+    with pytest.raises(SystemExit, match='3.14.0'):
+        quickstart.main(['--mode', 'verify', '--use-current-python'])
+
+
+def test_quickstart_prepare_preflight_blocks_missing_data_deps_before_audit(monkeypatch):
+    from scripts import quickstart
+
+    commands = []
+    monkeypatch.setattr(quickstart, 'probe_python_version', lambda _exe: (3, 12, 4))
+    monkeypatch.setattr(quickstart, 'run_cmd', lambda cmd, **kw: commands.append(cmd))
+    monkeypatch.setattr(
+        quickstart,
+        'missing_modules',
+        lambda _exe, mods: [m for m in mods if m in ('pyarrow', 'reasoning_gym')],
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        quickstart.main(['--mode', 'prepare', '--use-current-python'])
+    msg = str(exc.value)
+    assert 'pyarrow' in msg and 'reasoning_gym' in msg
+    assert 'pip install' in msg
+    assert not commands
+
+
+def test_quickstart_prepare_proceeds_when_all_deps_present(monkeypatch):
+    from scripts import quickstart
+
+    commands = []
+    monkeypatch.setattr(quickstart, 'probe_python_version', lambda _exe: (3, 12, 4))
+    monkeypatch.setattr(quickstart, 'missing_modules', lambda _exe, _mods: [])
+    monkeypatch.setattr(quickstart, 'run_cmd', lambda cmd, **kw: commands.append(cmd))
+
+    rc = quickstart.main(['--mode', 'prepare', '--use-current-python'])
+    assert rc == 0
+    assert [c[2] for c in commands] == [
+        'src.training.latent_mopd_three',
+        'scripts.restore_official_benchmarks',
+        'scripts.prepare_latent_mopd_three',
+    ]
+
+
+# ---------------------------------------------------------------------------
+# P0-2: EvalPlus multi-sample conversion, aggregation & per-suite safe reuse
+# ---------------------------------------------------------------------------
+
+
+def test_evalplus_convert_predictions_single_and_multi_sample():
+    from src.evaluation.evalplus_v2 import convert_predictions
+
+    tasks = [{'task_id': 'Mbpp/1'}, {'task_id': 'Mbpp/2'}]
+
+    # Single-sample backward compatibility
+    single = [
+        {'task_id': 'Mbpp/1', 'text': '```python\ndef f(): return 1\n```'},
+        {'task_id': 'Mbpp/2', 'text': '```python\ndef g(): return 2\n```'},
+    ]
+    out_single = convert_predictions(single, tasks)
+    assert len(out_single) == 2
+    assert [r['task_id'] for r in out_single] == ['Mbpp/1', 'Mbpp/2']
+
+    with pytest.raises(ValueError, match='one candidate per task'):
+        convert_predictions([single[0], single[0]], tasks, samples_per_task=1)
+
+    # Multi-sample valid (out-of-order rows sorted deterministically by task order + sample_index)
+    multi = [
+        {'task_id': 'Mbpp/2', 'sample_index': 1, 'text': '```python\ndef g(): return 21\n```'},
+        {'task_id': 'Mbpp/1', 'sample_index': 0, 'text': '```python\ndef f(): return 10\n```'},
+        {'task_id': 'Mbpp/2', 'sample_index': 0, 'text': '```python\ndef g(): return 20\n```'},
+        {'task_id': 'Mbpp/1', 'sample_index': 1, 'text': '```python\ndef f(): return 11\n```'},
+    ]
+    out_multi = convert_predictions(multi, tasks, samples_per_task=2)
+    assert len(out_multi) == 4
+    assert [r['task_id'] for r in out_multi] == ['Mbpp/1', 'Mbpp/1', 'Mbpp/2', 'Mbpp/2']
+    assert '10' in out_multi[0]['solution'] and '11' in out_multi[1]['solution']
+
+    # Reject missing/duplicate/bad sample_index
+    with pytest.raises(ValueError, match='sample_index'):
+        convert_predictions(
+            [
+                {'task_id': 'Mbpp/1', 'text': 'x'},
+                {'task_id': 'Mbpp/1', 'text': 'y'},
+                {'task_id': 'Mbpp/2', 'text': 'x'},
+                {'task_id': 'Mbpp/2', 'text': 'y'},
+            ],
+            tasks,
+            samples_per_task=2,
+        )
+    with pytest.raises(ValueError, match='Duplicate sample_index'):
+        convert_predictions(
+            [
+                {'task_id': 'Mbpp/1', 'sample_index': 0, 'text': 'x'},
+                {'task_id': 'Mbpp/1', 'sample_index': 0, 'text': 'y'},
+                {'task_id': 'Mbpp/2', 'sample_index': 0, 'text': 'x'},
+                {'task_id': 'Mbpp/2', 'sample_index': 1, 'text': 'y'},
+            ],
+            tasks,
+            samples_per_task=2,
+        )
+    with pytest.raises(ValueError, match='incomplete sample_index'):
+        convert_predictions(
+            [
+                {'task_id': 'Mbpp/1', 'sample_index': 0, 'text': 'x'},
+                {'task_id': 'Mbpp/2', 'sample_index': 0, 'text': 'x'},
+                {'task_id': 'Mbpp/2', 'sample_index': 1, 'text': 'y'},
+            ],
+            tasks,
+            samples_per_task=2,
+        )
+
+
+def test_evalplus_summarize_first_fail_second_pass_and_plus_requires_base():
+    from src.evaluation.evalplus_v2 import summarize_eval_results
+
+    evaluated = {
+        'Mbpp/1': [
+            {'base_status': 'fail', 'plus_status': 'pass'},  # base fail => plus must NOT count
+            {'base_status': 'pass', 'plus_status': 'pass'},
+        ],
+        'Mbpp/2': [
+            {'base_status': 'pass', 'plus_status': 'fail'},
+            {'base_status': 'fail', 'plus_status': 'fail'},
+        ],
+    }
+    agg = summarize_eval_results(evaluated, ['Mbpp/1', 'Mbpp/2'], samples_per_task=2)
+    assert agg['tasks'] == 2
+    assert agg['samples_per_task'] == 2
+    assert agg['total_candidates'] == 4
+    assert agg['base_passed'] == 2
+    assert agg['plus_passed'] == 1
+    assert agg['pass_at_1_base'] == pytest.approx(0.5)
+    assert agg['pass_at_1_plus'] == pytest.approx(0.25)
+
+    with pytest.raises(ValueError, match='task ID set mismatch'):
+        summarize_eval_results({'Mbpp/1': evaluated['Mbpp/1']}, ['Mbpp/1', 'Mbpp/2'], samples_per_task=2)
+    with pytest.raises(ValueError, match='returned 1 candidates; expected 2'):
+        summarize_eval_results(
+            {'Mbpp/1': evaluated['Mbpp/1'][:1], 'Mbpp/2': evaluated['Mbpp/2']},
+            ['Mbpp/1', 'Mbpp/2'],
+            samples_per_task=2,
+        )
+
+
+def test_score_code_local_v3_incremental_reuse_and_conflict_rejection(tmp_path, monkeypatch):
+    from scripts import score_code_local_v3 as scorer
+
+    fake_root = tmp_path / 'repo'
+    official_mbpp = fake_root / 'data/code_benchmarks/official/MbppPlus-v0.2.0.jsonl'
+    official_mbpp.parent.mkdir(parents=True)
+    official_mbpp.write_text('{"task_id": "Mbpp/1"}\n{"task_id": "Mbpp/2"}\n', encoding='utf-8')
+    monkeypatch.setattr(scorer, 'ROOT', fake_root)
+
+    cand_dir = tmp_path / 'model_a'
+    cand_dir.mkdir()
+    (cand_dir / 'code_dev.candidates.jsonl').write_text('{"sample_id": "c1", "text": "pass"}\n', encoding='utf-8')
+    (cand_dir / 'mbppplus.candidates.jsonl').write_text(
+        '{"task_id": "Mbpp/1", "sample_index": 0, "text": "v1"}\n', encoding='utf-8'
+    )
+    scores_root = tmp_path / 'scores'
+
+    monkeypatch.setattr(scorer, 'docker_ready', lambda _images: '27.0-fake')
+    calls = []
+
+    def fake_code_dev(candidates, out, image):
+        calls.append(('code_dev', Path(candidates).read_text(encoding='utf-8')))
+        return {'status': 'scored', 'tasks': 1, 'passed': 1, 'pass_rate': 1.0, 'image_id': image}
+
+    def fake_evalplus(suite, candidates, out, image, samples_per_task=1, root=fake_root):
+        calls.append((suite, samples_per_task, Path(candidates).read_text(encoding='utf-8')))
+        return {
+            'status': 'executed',
+            'tasks': 2,
+            'samples_per_task': samples_per_task,
+            'total_candidates': 2 * samples_per_task,
+            'base_passed': 2,
+            'plus_passed': 1,
+            'pass_at_1_base': 2 / (2 * samples_per_task),
+            'pass_at_1_plus': 1 / (2 * samples_per_task),
+            'image_id': image,
+        }
+
+    monkeypatch.setattr(scorer, 'score_code_dev', fake_code_dev)
+    monkeypatch.setattr(scorer, 'score_evalplus', fake_evalplus)
+
+    code_img = 'sha256:' + 'a' * 64
+    ep_img = 'sha256:' + 'b' * 64
+
+    # 1. Reject --samples-per-task > 1 for code_dev-only invocation
+    with pytest.raises(SystemExit):
+        scorer.main([str(cand_dir), '--suites', 'code_dev', '--samples-per-task', '2',
+                     '--code-image', code_img, '--scores-root', str(scores_root)])
+
+    # 2. Score code_dev only -> copies ONLY code_dev candidates
+    assert scorer.main([str(cand_dir), '--suites', 'code_dev', '--code-image', code_img,
+                        '--scores-root', str(scores_root)]) == 0
+    out_dir = scores_root / 'local' / 'model_a'
+    assert (out_dir / 'candidates' / 'code_dev.candidates.jsonl').is_file()
+    assert not (out_dir / 'candidates' / 'mbppplus.candidates.jsonl').exists()
+    assert len(calls) == 1
+
+    # 3. Incrementally score mbppplus (n=2) -> code_dev stays intact, mbppplus is scored
+    assert scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
+                        '--evalplus-image', ep_img, '--scores-root', str(scores_root)]) == 0
+    assert len(calls) == 2 and calls[-1][0] == 'mbppplus' and calls[-1][1] == 2
+    saved_scores = json.loads((out_dir / 'scores.json').read_text(encoding='utf-8'))
+    assert set(saved_scores['suites']) == {'code_dev', 'mbppplus'}
+    assert saved_scores['suites']['code_dev']['candidate_sha256']
+    assert saved_scores['suites']['mbppplus']['samples_per_task'] == 2
+
+    # 4. Exact repeat -> reuses without re-scoring
+    assert scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
+                        '--evalplus-image', ep_img, '--scores-root', str(scores_root)]) == 0
+    assert len(calls) == 2
+
+    # 5. Mutate mbppplus candidates without --force -> rejected BEFORE overwriting copied candidate
+    old_copied = (out_dir / 'candidates' / 'mbppplus.candidates.jsonl').read_text(encoding='utf-8')
+    (cand_dir / 'mbppplus.candidates.jsonl').write_text(
+        '{"task_id": "Mbpp/1", "sample_index": 0, "text": "v2-changed"}\n', encoding='utf-8'
+    )
+    assert scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
+                        '--evalplus-image', ep_img, '--scores-root', str(scores_root)]) == 1
+    assert (out_dir / 'candidates' / 'mbppplus.candidates.jsonl').read_text(encoding='utf-8') == old_copied
+    assert len(calls) == 2
+
+    # 6. Protocol / samples_per_task change without --force -> rejected
+    assert scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '1',
+                        '--evalplus-image', ep_img, '--scores-root', str(scores_root)]) == 1
+    assert len(calls) == 2
+
+    # 7. --force re-scores ONLY requested mbppplus while preserving code_dev input & entry
+    assert scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
+                        '--evalplus-image', ep_img, '--scores-root', str(scores_root), '--force']) == 0
+    assert len(calls) == 3
+    assert 'v2-changed' in (out_dir / 'candidates' / 'mbppplus.candidates.jsonl').read_text(encoding='utf-8')
+    updated_scores = json.loads((out_dir / 'scores.json').read_text(encoding='utf-8'))
+    assert updated_scores['suites']['code_dev'] == saved_scores['suites']['code_dev']
+
+    # 8. Legacy record missing identity fields without --force -> rejected
+    legacy = copy.deepcopy(updated_scores)
+    legacy['suites']['mbppplus'].pop('candidate_sha256')
+    (out_dir / 'scores.json').write_text(json.dumps(legacy), encoding='utf-8')
+    assert scorer.main([str(cand_dir), '--suites', 'mbppplus', '--samples-per-task', '2',
+                        '--evalplus-image', ep_img, '--scores-root', str(scores_root)]) == 1
+
+
+# ---------------------------------------------------------------------------
+# P0-3 & P0-4: Checkpoint pin-steps, fallback ordering & self-contained export
+# ---------------------------------------------------------------------------
+
+
+def _build_offline_tokenizer():
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {'<pad>': 0, '<eos>': 1, '<unk>': 2, 'hello': 3, 'world': 4, 'math': 5}
+    tok_backend = Tokenizer(WordLevel(vocab=vocab, unk_token='<unk>'))
+    tok_backend.pre_tokenizer = Whitespace()
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=tok_backend,
+        pad_token='<pad>',
+        eos_token='<eos>',
+        unk_token='<unk>',
+    )
+    tok.chat_template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+    return tok
+
+
+def test_checkpoint_pin_steps_segmented_continuation_and_fallback_ordering(tmp_path):
+    import torch
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    from src.training.latent_mopd_three import (
+        latest_resumable_checkpoint,
+        parse_pin_steps,
+        save_checkpoint,
+        validate_pin_steps,
+        verify_checkpoint_files,
+        verify_completed_pinned_checkpoints,
+    )
+    from src.training.runtime_v3 import VERSION, prepare_output
+
+    assert parse_pin_steps(['70,65', '70']) == (65, 70)
+    assert validate_pin_steps((65, 70), min_step=63, max_step=80) == (65, 70)
+    with pytest.raises(ValueError, match='within'):
+        validate_pin_steps((62,), min_step=63, max_step=80)
+
+    cfg = Qwen2Config(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+                      num_attention_heads=2, num_key_value_heads=1, pad_token_id=0, eos_token_id=1)
+    model = Qwen2ForCausalLM(cfg)
+    optim = torch.optim.AdamW(model.parameters(), lr=1e-5)
+    identity = {'schema': VERSION, 'hard': {'variant': 'latent'}, 'soft': {}}
+    prepare_output(tmp_path, identity)
+
+    # Segment 1: 65 -> 70 with --pin-steps 70
+    save_checkpoint(tmp_path, model, optim, identity, 65, keep=2, pin_steps=(70,))
+    save_checkpoint(tmp_path, model, optim, identity, 70, keep=2, pin_steps=(70,))
+    assert sorted(p.name for p in tmp_path.glob('checkpoint-*')) == ['checkpoint-65', 'checkpoint-70']
+
+    # Segment 2: re-pass --pin-steps 70, verify completed pin 70, continue 75 -> 80
+    selected, saved = latest_resumable_checkpoint(tmp_path, identity)
+    assert selected.name == 'checkpoint-70' and saved['step'] == 70
+    verify_completed_pinned_checkpoints(tmp_path, (70,), completed=70, min_step=63)
+    save_checkpoint(tmp_path, model, optim, identity, 75, keep=2, pin_steps=(70,))
+    save_checkpoint(tmp_path, model, optim, identity, 80, keep=2, pin_steps=(70,))
+
+    remaining = sorted(p.name for p in tmp_path.glob('checkpoint-*'))
+    assert remaining == ['checkpoint-70', 'checkpoint-75', 'checkpoint-80']
+    verify_checkpoint_files(tmp_path / 'checkpoint-70')
+
+    # Retroactive pin on an already-pruned step (65) must fail before continuing
+    with pytest.raises(ValueError, match='checkpoint-65 is missing'):
+        verify_completed_pinned_checkpoints(tmp_path, (65, 70), completed=80, min_step=63)
+
+    # Corrupt future checkpoint-80 and checkpoint-75 -> fallback to 70, then pin (70, 75) passes & 75 regenerates
+    (tmp_path / 'checkpoint-80/student/model.safetensors').write_bytes(b'corrupt')
+    (tmp_path / 'checkpoint-75/student/model.safetensors').write_bytes(b'corrupt')
+    fallback_path, fallback_saved = latest_resumable_checkpoint(tmp_path, identity)
+    assert fallback_path.name == 'checkpoint-70' and fallback_saved['step'] == 70
+    verify_completed_pinned_checkpoints(tmp_path, (70, 75), completed=fallback_saved['step'], min_step=63)
+    prepare_output(tmp_path, identity, resume_step=70, policy='archive_future_v2')
+    assert sorted(p.name for p in tmp_path.glob('checkpoint-*')) == ['checkpoint-70']
+    save_checkpoint(tmp_path, model, optim, identity, 75, keep=2, pin_steps=(70, 75))
+    assert sorted(p.name for p in tmp_path.glob('checkpoint-*')) == ['checkpoint-70', 'checkpoint-75']
+    verify_checkpoint_files(tmp_path / 'checkpoint-75')
+
+
+def test_self_contained_student_export_tokenizer_kv_cache_and_exception_restore(tmp_path, monkeypatch):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig, Qwen2Config, Qwen2ForCausalLM
+    from src.training.latent_mopd_three import save_checkpoint, verify_checkpoint_files
+    from src.training.runtime_v3 import VERSION
+
+    tok = _build_offline_tokenizer()
+    cfg = Qwen2Config(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+                      num_attention_heads=2, num_key_value_heads=1, pad_token_id=0, eos_token_id=1)
+    model = Qwen2ForCausalLM(cfg)
+    model.config.use_cache = False
+    model.generation_config.use_cache = False
+    optim = torch.optim.AdamW(model.parameters(), lr=1e-5)
+    identity = {'schema': VERSION, 'hard': {'variant': 'latent'}, 'soft': {}}
+
+    save_checkpoint(tmp_path, model, optim, identity, 70, keep=2, tokenizer=tok, pin_steps=(70,))
+
+    # Training-time flags must be restored after export
+    assert model.config.use_cache is False
+    assert model.generation_config.use_cache is False
+
+    ckpt = tmp_path / 'checkpoint-70'
+    student_dir = ckpt / 'student'
+    verify_checkpoint_files(ckpt)
+
+    # Offline reload tokenizer + model + effective GenerationConfig and generate with KV cache
+    reloaded_tok = AutoTokenizer.from_pretrained(student_dir, local_files_only=True)
+    reloaded_model = AutoModelForCausalLM.from_pretrained(student_dir, local_files_only=True)
+    reloaded_gen_cfg = GenerationConfig.from_pretrained(student_dir, local_files_only=True)
+
+    assert reloaded_tok.chat_template == tok.chat_template
+    assert reloaded_model.config.use_cache is True
+    assert reloaded_gen_cfg.use_cache is True
+
+    inputs = reloaded_tok('hello world', return_tensors='pt')
+    gen_out = reloaded_model.generate(
+        input_ids=inputs['input_ids'],
+        attention_mask=inputs['attention_mask'],
+        max_new_tokens=2,
+        do_sample=False,
+        return_dict_in_generate=True,
+    )
+    assert gen_out.sequences.shape[1] > inputs['input_ids'].shape[1]
+    assert gen_out.past_key_values is not None
+
+    # Save failure must still restore BOTH model.config.use_cache and generation_config.use_cache
+    def boom(*_args, **_kwargs):
+        assert model.config.use_cache is True
+        assert model.generation_config.use_cache is True
+        raise RuntimeError('simulated disk error')
+
+    monkeypatch.setattr(model, 'save_pretrained', boom)
+    with pytest.raises(RuntimeError, match='simulated disk error'):
+        save_checkpoint(tmp_path, model, optim, identity, 71, keep=2, tokenizer=tok)
+    assert model.config.use_cache is False
+    assert model.generation_config.use_cache is False
+
+
+# ---------------------------------------------------------------------------
+# P0-5: verify_repository.py scores.json structural & arithmetic checks
+# ---------------------------------------------------------------------------
+
+
+def test_verify_scores_record_passes_repo_scores_and_rejects_tampering():
+    from tools.verify_repository import RESULTS, read_json, verify_scores_record
+
+    scores = read_json(RESULTS)
+    verify_scores_record(scores)
+
+    bad_hash = copy.deepcopy(scores)
+    bad_hash['checkpoint_manifest_sha256'] = 'not-a-sha256'
+    with pytest.raises(ValueError, match='Invalid SHA-256'):
+        verify_scores_record(bad_hash)
+
+    bad_macro = copy.deepcopy(scores)
+    bad_macro['dev']['small_per_checkpoint']['70']['macro_pct'] = 99.0
+    with pytest.raises(ValueError, match='macro_pct mismatch'):
+        verify_scores_record(bad_macro)
+
+    bad_retest = copy.deepcopy(scores)
+    bad_retest['benchmarks']['mbpp']['diagnostic_retest']['score_pct'] = 71.0
+    with pytest.raises(ValueError, match='score_pct mismatch'):
+        verify_scores_record(bad_retest)
+
+    bad_gym = copy.deepcopy(scores)
+    bad_gym['benchmarks']['gym']['local_fixture']['partial_credit_pp'] = 1.0
+    with pytest.raises(ValueError, match='full\\+partial'):
+        verify_scores_record(bad_gym)

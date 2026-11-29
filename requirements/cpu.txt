@@ -1,4 +1,4 @@
-# CPU regression and lightweight verification (Python 3.10-3.13).
+# CPU regression and lightweight verification (Python 3.11-3.13).
 # Install PyTorch CPU wheel first:
 #   python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
 transformers==4.57.6

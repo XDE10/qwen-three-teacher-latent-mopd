@@ -31,7 +31,7 @@ This document is designed for **external AI coding agents** (e.g., Codex, Claude
 
 ## 3. Environment Prerequisites & Pre-Flight Checks
 
-- **Python**: `3.10` – `3.13` (3.12 recommended).
+- **Python**: `3.11` – `3.13` (3.11 and 3.12 verified in CI; `reasoning-gym==0.1.19` requires `>=3.11`).
 - **OS**: Linux / WSL2 / macOS / Windows for CPU verification; Linux or WSL2 with NVIDIA CUDA GPU (BF16) for training; Docker required for code scoring.
 - **Network**: Required once for `pip` packages, Hugging Face pinned models/datasets, and GitHub benchmark releases.
 
@@ -111,14 +111,15 @@ python -m src.training.latent_mopd_three latent \
 ### Step 4 — Resume & Derived Continuation
 
 - **Same-budget resume**: Re-run the exact same command with `--resume`.
-- **Extended-budget continuation (e.g., 62 -> 80 steps)**:
+- **Extended-budget continuation (e.g., 62 -> 80 steps, preserving Step 70)**:
   ```bash
   python -m scripts.continue_latent_mopd_three \
     --manifest runs/latent_mopd_three/release/manifest.json \
     --parent-checkpoint runs/formal/latent_mopd_three_latent/checkpoint-62 \
     --output-root runs/extended80 \
-    --target-step 80 --checkpoint-every 5
+    --target-step 80 --checkpoint-every 5 --pin-steps 70
   ```
+  Pass `--stop-at-step 70` to stop directly at Step 70; when resuming a segmented continuation, re-pass `--pin-steps 70` so rolling cleanup continues protecting Step 70.
 
 ### Step 5 — Dev Evaluation & Docker Sandboxed Code Scoring
 
@@ -136,7 +137,7 @@ python -m scripts.score_code_local_v3 runs/dev/step62 \
 
 ### Step 6 — Student Model Deployment / Inference
 
-Every sealed checkpoint stores a standard Hugging Face model directory at `checkpoint-<N>/student/`. Load it directly with `transformers` or `vLLM` (no teacher models needed):
+Every newly sealed checkpoint stores a self-contained Hugging Face directory at `checkpoint-<N>/student/` (model weights, config with `use_cache=True`, effective generation config with `use_cache=True`, and the student tokenizer + chat template). Load it directly with `transformers` or `vLLM` (no teacher models needed):
 
 ```python
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -146,6 +147,8 @@ ckpt = "runs/formal/latent_mopd_three_latent/checkpoint-62/student"
 tokenizer = AutoTokenizer.from_pretrained(ckpt)
 model = AutoModelForCausalLM.from_pretrained(ckpt, torch_dtype=torch.bfloat16, device_map="auto")
 ```
+
+> **Historical weight copies without bundled tokenizer files**: Load the tokenizer from the pinned base student revision (`deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B`, revision `ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562`) and pass `use_cache=True` explicitly to `model.generate(...)`.
 
 ---
 

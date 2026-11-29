@@ -3,20 +3,102 @@ from pathlib import Path
 import json
 from src.evaluation.code_v2 import extract_code
 
+SCORING_PROTOCOL_VERSION = 'evalplus-docker-v2'
 
-def convert_predictions(predictions, tasks):
+
+def _is_strict_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def convert_predictions(predictions, tasks, samples_per_task=1):
+    if not _is_strict_int(samples_per_task) or samples_per_task < 1:
+        raise ValueError('samples_per_task must be a positive integer')
     expected = {r['task_id'] for r in tasks}
-    if len({r['task_id'] for r in predictions}) != len(predictions):
-        raise ValueError('pass@1 requires one candidate per task')
-    if {r['task_id'] for r in predictions} != expected:
-        raise ValueError('Official task ID set mismatch')
+
     # 'solution' is a complete program; never append official reference code/tests.
     def safe_extract(text):
         try:
             return extract_code(text)
         except Exception:
             return text
-    return [{'task_id': r['task_id'], 'solution': safe_extract(r['text'])} for r in predictions]
+
+    if samples_per_task == 1:
+        if len({r['task_id'] for r in predictions}) != len(predictions):
+            raise ValueError('pass@1 requires one candidate per task')
+        if {r['task_id'] for r in predictions} != expected:
+            raise ValueError('Official task ID set mismatch')
+        for row in predictions:
+            if 'sample_index' in row and (not _is_strict_int(row['sample_index']) or row['sample_index'] != 0):
+                raise ValueError(f"Single-sample mode requires sample_index=0 for {row['task_id']}")
+        return [{'task_id': r['task_id'], 'solution': safe_extract(r['text'])} for r in predictions]
+
+    by_task = {}
+    for row in predictions:
+        task_id = row.get('task_id')
+        if task_id not in expected:
+            raise ValueError(f'Unexpected official task ID: {task_id!r}')
+        idx = row.get('sample_index')
+        if not _is_strict_int(idx) or not (0 <= idx < samples_per_task):
+            raise ValueError(f'Multi-sample mode requires integer sample_index in 0..{samples_per_task - 1} for {task_id}')
+        bucket = by_task.setdefault(task_id, {})
+        if idx in bucket:
+            raise ValueError(f'Duplicate sample_index={idx} for {task_id}')
+        bucket[idx] = row
+
+    if set(by_task) != expected:
+        raise ValueError('Official task ID set mismatch')
+    expected_indices = set(range(samples_per_task))
+    converted = []
+    for task in tasks:
+        task_id = task['task_id']
+        bucket = by_task[task_id]
+        if set(bucket) != expected_indices:
+            raise ValueError(
+                f'Task {task_id} has incomplete sample_index set {sorted(bucket)}; expected 0..{samples_per_task - 1}'
+            )
+        for idx in range(samples_per_task):
+            converted.append({'task_id': task_id, 'solution': safe_extract(bucket[idx]['text'])})
+    return converted
+
+
+def summarize_eval_results(evaluated, expected_task_ids, samples_per_task=1):
+    if not _is_strict_int(samples_per_task) or samples_per_task < 1:
+        raise ValueError('samples_per_task must be a positive integer')
+    if not isinstance(evaluated, dict):
+        raise ValueError('EvalPlus eval payload must be a JSON object')
+    expected = set(expected_task_ids)
+    actual = set(evaluated)
+    if actual != expected:
+        missing = len(expected - actual)
+        extra = len(actual - expected)
+        raise ValueError(f'EvalPlus results task ID set mismatch (missing={missing}, extra={extra})')
+    base_passed = 0
+    plus_passed = 0
+    total_candidates = 0
+    for task_id in expected:
+        runs = evaluated[task_id]
+        if not isinstance(runs, list) or len(runs) != samples_per_task:
+            got = len(runs) if isinstance(runs, list) else type(runs).__name__
+            raise ValueError(f'Task {task_id} returned {got} candidates; expected {samples_per_task}')
+        for run in runs:
+            if not isinstance(run, dict):
+                raise ValueError(f'Invalid candidate result entry for {task_id}')
+            total_candidates += 1
+            base_ok = run.get('base_status') == 'pass'
+            if base_ok:
+                base_passed += 1
+                if run.get('plus_status') == 'pass':
+                    plus_passed += 1
+    tasks = len(expected)
+    return {
+        'tasks': tasks,
+        'samples_per_task': samples_per_task,
+        'total_candidates': total_candidates,
+        'base_passed': base_passed,
+        'plus_passed': plus_passed,
+        'pass_at_1_base': base_passed / total_candidates if total_candidates else None,
+        'pass_at_1_plus': plus_passed / total_candidates if total_candidates else None,
+    }
 
 
 MEMORY_POLICIES = ('vms-headroom-v1', 'legacy-fixed-1g')

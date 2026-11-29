@@ -7,7 +7,7 @@
 [English](README.md) | **简体中文**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.10--3.13-green.svg)](pyproject.toml)
+[![Python](https://img.shields.io/badge/Python-3.11--3.13-green.svg)](pyproject.toml)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.8.0-ee4c2c.svg)](requirements/cuda.txt)
 [![Paper](https://img.shields.io/badge/arXiv-2610.02381-b31b1b.svg)](https://arxiv.org/html/2610.02381v1)
 
@@ -35,10 +35,10 @@ flowchart LR
 
 | 角色 | Hugging Face 模型 | 锁定 Revision |
 | :--- | :--- | :--- |
-| **学生**（全参数 BF16） | `deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B` | `ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562` |
-| **数学教师**（冻结） | `hbx/JustRL-DeepSeek-1.5B` | `0637e4096c789c67f9eecbe8355e0bdeddede1c2` |
-| **代码教师**（冻结） | `Fate-Zero/Archer2.0-Code-1.5B-Preview` | `db1e1ff9f3c36f7177f3896358ce26edeb62ce56` |
-| **逻辑教师**（冻结） | `nvidia/Nemotron-Research-Reasoning-Qwen-1.5B` | `a8e647c7a46f04e84ce732d6fa3fa627ba343b8d` |
+| **学生**（FP32 参数 + BF16 CUDA autocast） | `deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B` | `ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562` |
+| **数学教师**（冻结 BF16） | `hbx/JustRL-DeepSeek-1.5B` | `0637e4096c789c67f9eecbe8355e0bdeddede1c2` |
+| **代码教师**（冻结 BF16） | `Fate-Zero/Archer2.0-Code-1.5B-Preview` | `db1e1ff9f3c36f7177f3896358ce26edeb62ce56` |
+| **逻辑教师**（冻结 BF16） | `nvidia/Nemotron-Research-Reasoning-Qwen-1.5B` | `a8e647c7a46f04e84ce732d6fa3fa627ba343b8d` |
 
 ---
 
@@ -108,7 +108,7 @@ python scripts/quickstart.py --mode smoke
 python scripts/quickstart.py --mode train
 ```
 
-同一输出目录中断恢复时直接加 `--resume`；若需在完成 62 步后以独立派生身份延长训练预算（例如 `62 -> 80` 步且完整保留父断点、优化器矩与 RNG 状态），使用 [`scripts/continue_latent_mopd_three.py`](scripts/continue_latent_mopd_three.py)（详见 [docs/latent_mopd_three_continuation.md](docs/latent_mopd_three_continuation.md)）。
+同一输出目录中断恢复时直接加 `--resume`；若需在完成 62 步后以独立派生身份延长训练预算（例如 `62 -> 80` 步且完整保留父断点、优化器矩与 RNG 状态），使用 [`scripts/continue_latent_mopd_three.py`](scripts/continue_latent_mopd_three.py) 并传入 `--pin-steps 70` 防止滚动清理删除 Step 70（仅需复现 Step 70 时可直接 `--stop-at-step 70`，详见 [docs/latent_mopd_three_continuation.md](docs/latent_mopd_three_continuation.md)）。
 
 ### 4. 三域开发集评测与 Docker 沙箱代码评分
 
@@ -150,6 +150,12 @@ python -m scripts.score_code_local_v3 runs/dev/step62 \
 
 - 机器可读分母、采样参数、复判与重测详情见 [reports/latent_mopd_three_closeout_20261121/README.md](reports/latent_mopd_three_closeout_20261121/README.md) 与 [scores.json](reports/latent_mopd_three_closeout_20261121/scores.json)。
 - 完整算法公式、三代路线演进（含历史 Qwen2.5 双教师 OPD-v3 与双域 R1 探索）及一线工程踩坑复盘见 [docs/EXPERIMENT_REPORT.md](docs/EXPERIMENT_REPORT.md)。
+
+### 证据范围、局限性与后续计划
+
+- **仓库可执行范围 vs. 历史终评回执**：本公开仓库完整提供数据构建、单卡训练/派生续训、三域开发集评测，以及 Docker 沙箱代码评分（`code_dev` 与外部 EvalPlus 单/多样本候选）。上表 Step 70 的九项基准成绩属于**历史收尾归档结果**（已通过结构与内部算术自洽校验并记录源回执哈希），公开仓库不包含九项外部基准的推理生成 harness；且历史归档的本地 Step 70 权重副本缺少原始封存 `checkpoint_manifest.json`，第三方尚无法仅凭该副本独立重建权重到评分的完整哈希链。
+- **研究归因与选型边界**：表中论文 Base 与论文 62 步为跨来源公开参考值，本项目未在本地同一协议下重跑三教师 `Base` / `token-only` / `last-3 latent` 消融对照，因此结果说明单卡独立复现可达到近论文水准，不宣称单独因果隔离了 latent 通道净增益。Step 70 相对 Step 60 的选型依据主要来自 `math_dev`（`211/256 -> 224/256`，截断 `34 -> 20`；双方均完成题为 `204/215 -> 206/215`），`code_dev` 与 `logic_dev` 配对区间均跨零。Reasoning Gym（`70.52%`）为本地 925 题重建验证器均分（`621/925` 满分 + `3.39 pp` 部分分），MBPP/MBPP+ 则体现出对推理提示词与代码提取协议的高度敏感性。
+- **后续工作（P1）**：（1）研究后续：同协议对比本地 `Base`、`token-only` 与 `last-3`（均取 Step 62 与 70），并做 MBPP 提示×提取 `2×2` 对照（每套提示生成一次复用输出），按需在新建封存权重上重跑九项终评；（2）工程后续：设计支持跨机迁移且仍可防篡改核验的相对路径 `run_identity` 与显式路径映射校验。
 
 ---
 

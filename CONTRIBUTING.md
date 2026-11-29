@@ -8,7 +8,7 @@ Thank you for your interest in contributing to **Qwen Three-Teacher Latent-MOPD*
 python scripts/quickstart.py --mode demo
 ```
 
-Or manually install into a Python 3.10–3.13 virtual environment:
+Or manually install into a Python 3.11–3.13 virtual environment:
 
 ```bash
 python -m venv .venv

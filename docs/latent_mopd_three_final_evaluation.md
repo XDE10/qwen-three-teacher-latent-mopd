@@ -1,8 +1,10 @@
-# Dev Evaluation & Nine-Benchmark Final Scoring
+# Dev Evaluation, Docker Candidate Scoring & Historical Nine-Benchmark Records
+
+> **Scope boundary**: This repository includes runnable end-to-end scripts for **three-domain dev evaluation** (`math_dev`, `code_dev`, `logic_dev`) and **Docker-sandboxed code candidate scoring** (`code_dev`, plus external `humanevalplus` / `mbppplus` candidates). The nine-benchmark Step 70 table in the README and closeout report documents **historical closeout records**; this repository does not bundle an external nine-benchmark inference harness.
 
 Development sets are used solely for checkpoint selection (steps 60, 70, 80 -> selected **Step 70**). Final benchmark test sets are never used for training or model selection.
 
-## 1. Three-Domain Dev Evaluation
+## 1. Three-Domain Dev Evaluation (End-to-End Runnable)
 
 ```bash
 # Generate predictions (omit --checkpoint to evaluate Base R1)
@@ -22,23 +24,33 @@ python -m scripts.score_code_local_v3 runs/dev/step62 \
   --suites code_dev --code-image "$CODE_IMG" --scores-root runs/scores
 ```
 
-## 2. Official EvalPlus Docker Sandbox (HumanEval+ / MBPP+)
+## 2. Official EvalPlus Docker Sandbox (External Candidate Scoring)
+
+`scripts/score_code_local_v3.py` scores externally generated `<CANDIDATE_DIR>/humanevalplus.candidates.jsonl` or `<CANDIDATE_DIR>/mbppplus.candidates.jsonl` inside a sealed EvalPlus v0.3.1 Docker container (zero network, read-only rootfs, non-root user):
+
+- **Single-sample (`--samples-per-task 1`, default)**: one JSON object per official `task_id` (`{"task_id": "...", "text": "..."}`).
+- **Multi-sample (`--samples-per-task N`, e.g. `2` for MBPP `378x2`)**: full official task set with exactly `N` rows per `task_id` and integer `sample_index` covering `0..N-1` (`{"task_id": "...", "sample_index": 0, "text": "..."}`). Aggregates all candidates (`pass_at_1_base = base_passed / total_candidates`, `pass_at_1_plus = plus_passed / total_candidates`, where Plus requires Base pass).
+- **Per-suite safe reuse**: Each suite binds `candidate_sha256`, `image_id`, `scoring_protocol_version` (and `dataset_sha256` + `samples_per_task` for EvalPlus). Adding a new suite scores incrementally without touching previously scored suites; changing candidates or protocol without `--force` fails before overwriting any candidate copy.
 
 ```bash
 python -m scripts.restore_official_benchmarks
 docker build -f scripts/docker/evalplus-0.3.1.Dockerfile -t evalplus-sandbox:0.3.1 .
 EVALPLUS_IMG=$(docker image inspect --format '{{.Id}}' evalplus-sandbox:0.3.1)
 
-python -m scripts.score_code_local_v3 runs/eval/step70 \
-  --suites humanevalplus mbppplus \
+# Replace <CANDIDATE_DIR> with a directory containing mbppplus.candidates.jsonl (and/or humanevalplus.candidates.jsonl)
+python -m scripts.score_code_local_v3 <CANDIDATE_DIR> \
+  --suites mbppplus \
+  --samples-per-task 2 \
   --evalplus-image "$EVALPLUS_IMG" \
   --scores-root runs/scores
 ```
 
-## 3. Nine-Benchmark Protocol Summary
+## 3. Historical Nine-Benchmark Step 70 Protocol & Audit Boundary
 
-- **Math** (`AIME24` 30×16, `AIME25` 30×16, `Minerva` 272×4; `max_tokens=31744`; `Math-Verify` primary grading).
-- **Code** (`MBPP` / `MBPP+` 378×2 in EvalPlus 0.3.1 Docker; `LiveCodeBench-e` 67 date-filtered items × 4; `max_tokens=16384`).
-- **Logic** (`BBH` 27×40=1080×1, `MuSR` 3×250=750×1 at `max_tokens=8192`; `Reasoning Gym` 37×25=925×1 local rebuild at `max_tokens=16384`).
+The historical Step 70 closeout scores in [reports/latent_mopd_three_closeout_20261121/README.md](../reports/latent_mopd_three_closeout_20261121/README.md) and [scores.json](../reports/latent_mopd_three_closeout_20261121/scores.json) were collected under the following benchmark specifications:
 
-See [reports/latent_mopd_three_closeout_20261121/README.md](../reports/latent_mopd_three_closeout_20261121/README.md) and [scores.json](../reports/latent_mopd_three_closeout_20261121/scores.json) for full denominators, original scores, and prompt-adjusted retest records.
+- **Math**: `AIME24` ($30\times16$, $T=0.7$), `AIME25` ($30\times16$, $T=0.6$), `Minerva` ($272\times4$, $T=0.7$); `max_tokens=31744`; `Math-Verify` primary grading.
+- **Code**: `MBPP` / `MBPP+` ($378\times2$, $T=0.7$, `max_tokens=16384`) in EvalPlus 0.3.1 Docker; `LiveCodeBench-e` (165 generated $\times 4 = 660$, 67 date-filtered scored $\times 4 = 268$, $T=0.6$, `max_tokens=16384`).
+- **Logic**: `BBH` ($1080\times1$, $T=0.7$, `max_tokens=8192`); `MuSR` ($750\times1$, $T=0.7$, `max_tokens=8192`, diagnostic retest re-ran 250 object-placement items and reused 500 original outputs); `Reasoning Gym` ($925\times1$, $T=0.7$, `max_tokens=16384`, local 925-item rebuild with 621 full-credit items + 3.39 pp partial credit).
+
+**Verification boundary**: `python tools/verify_repository.py` checks schema, hash formats, count bounds, and derivable internal arithmetic of `scores.json`. Original scores, reviewed scores, and prompt-adjusted diagnostic retests are reported separately. Because the archived local Step 70 weight copy does not include its original sealed `checkpoint_manifest.json`, third-party verification of the historical weight-to-score hash chain remains an explicit audit gap.

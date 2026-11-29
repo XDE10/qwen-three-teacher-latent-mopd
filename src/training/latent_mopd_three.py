@@ -274,23 +274,91 @@ def file_digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def save_checkpoint(output, student, optimizer, identity, step, keep):
+def parse_pin_steps(values):
+    """Parse space- or comma-separated step numbers into a sorted unique tuple."""
+    if not values:
+        return ()
+    if isinstance(values, (int, str)):
+        values = [values]
+    parsed = set()
+    for item in values:
+        if isinstance(item, bool):
+            raise ValueError('Pin step must be an integer')
+        if isinstance(item, int):
+            if item < 1:
+                raise ValueError(f'Pin step must be positive, got {item}')
+            parsed.add(item)
+            continue
+        for token in str(item).split(','):
+            token = token.strip()
+            if not token:
+                continue
+            if not token.isdigit() or int(token) < 1:
+                raise ValueError(f'Invalid pin step {token!r}; expected positive integer')
+            parsed.add(int(token))
+    return tuple(sorted(parsed))
+
+
+def validate_pin_steps(pin_steps, *, min_step=1, max_step):
+    for step in pin_steps:
+        if not (min_step <= step <= max_step):
+            raise ValueError(f'Pinned step {step} must be within [{min_step}, {max_step}]')
+    return tuple(sorted(set(pin_steps)))
+
+
+def verify_completed_pinned_checkpoints(output, pin_steps, completed, *, min_step=1):
+    """Verify every pinned step already <= completed exists and passes manifest verification."""
+    output = Path(output)
+    verified = {}
+    for step in sorted(set(pin_steps)):
+        if min_step <= step <= completed:
+            ckpt = output / f'checkpoint-{step}'
+            if not ckpt.is_dir():
+                raise ValueError(
+                    f'Pinned checkpoint-{step} is missing in {output} (resumed at step {completed}); '
+                    'cannot retroactively pin a step that was already pruned or never saved.'
+                )
+            verified[step] = verify_checkpoint_files(ckpt, verify_optimizer=True)
+    return verified
+
+
+def save_checkpoint(output, student, optimizer, identity, step, keep, *, tokenizer=None, pin_steps=()):
     target = output / f'checkpoint-{step}'
+    prev_config_use_cache = getattr(student.config, 'use_cache', None)
+    gen_cfg = getattr(student, 'generation_config', None)
+    has_gen_use_cache = gen_cfg is not None and hasattr(gen_cfg, 'use_cache')
+    prev_gen_use_cache = gen_cfg.use_cache if has_gen_use_cache else None
     with tempfile.TemporaryDirectory(prefix='.checkpoint-incomplete-', dir=output) as workspace:
         tmp = Path(workspace) / target.name
         tmp.mkdir()
-        student.save_pretrained(tmp / 'student', safe_serialization=True)
+        try:
+            student.config.use_cache = True
+            if has_gen_use_cache:
+                gen_cfg.use_cache = True
+            student.save_pretrained(tmp / 'student', safe_serialization=True)
+            if tokenizer is not None:
+                tokenizer.save_pretrained(tmp / 'student')
+        finally:
+            student.config.use_cache = prev_config_use_cache
+            if has_gen_use_cache:
+                gen_cfg.use_cache = prev_gen_use_cache
         torch.save({'optimizer': optimizer.state_dict(), 'step': step, **opd.rng_state()}, tmp / 'engine.pt')
         write(tmp / 'run_identity.json', identity)
         files = {p.relative_to(tmp).as_posix(): file_digest(p) for p in tmp.rglob('*') if p.is_file()}
         write(tmp / 'checkpoint_manifest.json', files)
         tmp.rename(target)
+    pinned = set(pin_steps)
     checkpoints = sorted(
         (p for p in output.glob('checkpoint-*') if p.is_dir() and p.name.removeprefix('checkpoint-').isdigit()),
         key=lambda p: int(p.name.removeprefix('checkpoint-')),
     )
-    for obsolete in checkpoints[:-keep]:
-        shutil.rmtree(obsolete)
+    protected = set(checkpoints[-keep:]) if keep > 0 else set(checkpoints)
+    for p in checkpoints:
+        if int(p.name.removeprefix('checkpoint-')) in pinned:
+            protected.add(p)
+    for obsolete in checkpoints:
+        if obsolete not in protected:
+            shutil.rmtree(obsolete)
 
 
 def verify_checkpoint_files(path, *, verify_optimizer=True):
@@ -383,11 +451,15 @@ def run(args, tokenizer, tokenizer_path, audit, schedule, assets):
               'rollout_batch': args.rollout_batch, 'max_new_tokens': args.max_new_tokens,
               'packing_tokens': PACK_TOKENS, 'worker_responses': WORKER_RESPONSES}
     identity = build_identity(config, contracts, opd.ROOT, sources=SOURCE_FILES)
+    pin_steps = parse_pin_steps(getattr(args, 'pin_steps', ()))
+    pin_min_step = getattr(args, 'pin_min_step', 1)
+    validate_pin_steps(pin_steps, min_step=pin_min_step, max_step=args.steps)
     initial = 0
     saved = None
     if args.resume:
         saved_path, saved = latest_resumable_checkpoint(output, identity)
         initial = saved['step']
+        verify_completed_pinned_checkpoints(output, pin_steps, initial, min_step=pin_min_step)
         del student
         torch.cuda.empty_cache()
         student = load(saved_path / 'student', torch.float32)
@@ -448,9 +520,12 @@ def run(args, tokenizer, tokenizer_path, audit, schedule, assets):
             print(json.dumps(record), file=log, flush=True)
             progress.event(step, domain, 'optimizer_done', **{k: v for k, v in record.items()
                                                                if k not in ('step', 'domain')})
-            if step == 1 or step % args.checkpoint_every == 0 or step == last:
+            if step == 1 or step % args.checkpoint_every == 0 or step == last or step in pin_steps:
                 progress.event(step, domain, 'checkpoint_start')
-                save_checkpoint(output, student, optimizer, identity, step, args.keep_checkpoints)
+                save_checkpoint(
+                    output, student, optimizer, identity, step, args.keep_checkpoints,
+                    tokenizer=tokenizer, pin_steps=pin_steps,
+                )
                 progress.event(step, domain, 'checkpoint_saved')
 
 
@@ -470,6 +545,8 @@ def main():
     parser.add_argument('--rollout-batch', type=int, default=4)
     parser.add_argument('--checkpoint-every', type=int, default=10)
     parser.add_argument('--keep-checkpoints', type=int, default=2)
+    parser.add_argument('--pin-steps', nargs='*', default=[],
+                        help='Step numbers to force-save and protect from rolling cleanup (comma or space separated)')
     parser.add_argument('--stop-at-step', type=int)
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()
@@ -478,6 +555,10 @@ def main():
         parser.error('Training budgets must be positive')
     if args.stop_at_step is not None and not 1 <= args.stop_at_step <= args.steps:
         parser.error('stop-at-step must be within [1, steps]')
+    try:
+        args.pin_steps = validate_pin_steps(parse_pin_steps(args.pin_steps), min_step=1, max_step=args.steps)
+    except ValueError as error:
+        parser.error(str(error))
     if args.variant != 'audit' and args.manifest is None:
         parser.error('Training requires a released manifest')
     assets = args.assets_dir if args.assets_dir.is_absolute() else (opd.ROOT / args.assets_dir)

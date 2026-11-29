@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import math
+import re
 from pathlib import Path
 import sys
 
@@ -85,6 +87,117 @@ def verify_no_hardcoding():
         raise ValueError('Hardcoding check failed:\n  ' + '\n  '.join(violations))
 
 
+SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+def _require_sha256(value, label):
+    if not isinstance(value, str) or not SHA256_RE.match(value):
+        raise ValueError(f'Invalid SHA-256 format for {label}: {value!r}')
+
+
+def _require_pct(value, label):
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not (0.0 <= float(value) <= 100.0):
+        raise ValueError(f'Percentage out of [0, 100] for {label}: {value!r}')
+
+
+def verify_scores_record(scores):
+    """Verify closing score schema, hash formats, count bounds, and derivable internal arithmetic."""
+    if scores.get('checkpoint_step') != 70 or set(scores.get('benchmarks', {})) != BENCHMARKS:
+        raise ValueError('The closing score record must describe step 70 and the nine benchmarks')
+    _require_sha256(scores.get('checkpoint_manifest_sha256'), 'checkpoint_manifest_sha256')
+    receipts = scores.get('source_receipts_sha256')
+    if not isinstance(receipts, dict) or not receipts:
+        raise ValueError('source_receipts_sha256 must be a non-empty mapping')
+    for name, digest_hex in receipts.items():
+        _require_sha256(digest_hex, f'source_receipts_sha256.{name}')
+
+    dev = scores.get('dev')
+    if not isinstance(dev, dict):
+        raise ValueError('scores.json is missing dev section')
+    small_n = dev.get('small_per_task')
+    if not isinstance(small_n, int) or small_n <= 0:
+        raise ValueError('dev.small_per_task must be a positive integer')
+    small_ckpts = dev.get('small_per_checkpoint', {})
+    if set(small_ckpts) != {'60', '70', '80'}:
+        raise ValueError('dev.small_per_checkpoint must contain steps 60, 70, and 80')
+    dev_domains = {'math_dev', 'code_dev', 'logic_dev'}
+    for step_key, item in small_ckpts.items():
+        correct = item.get('correct', {})
+        truncated = item.get('truncated', {})
+        if set(correct) != dev_domains or set(truncated) != dev_domains:
+            raise ValueError(f'dev.small_per_checkpoint[{step_key}] missing required domains')
+        for dom in dev_domains:
+            if not (0 <= correct[dom] <= small_n and 0 <= truncated[dom] <= small_n):
+                raise ValueError(f'Out-of-range dev counts for step {step_key} domain {dom}')
+        expected_macro = 100.0 * sum(correct.values()) / (len(dev_domains) * small_n)
+        if not math.isclose(item['macro_pct'], expected_macro, abs_tol=1e-9):
+            raise ValueError(f'dev macro_pct mismatch for step {step_key}')
+
+    for block_name in ('math_256_reviewed', 'math_both_finished'):
+        block = dev[block_name]
+        n = block['n']
+        if n <= 0:
+            raise ValueError(f'dev.{block_name}.n must be positive')
+        c60, c70 = block['correct']['60'], block['correct']['70']
+        t60, t70 = block['truncated']['60'], block['truncated']['70']
+        if not (0 <= c60 <= n and 0 <= c70 <= n and 0 <= t60 <= n and 0 <= t70 <= n):
+            raise ValueError(f'dev.{block_name} counts out of [0, {n}]')
+        if c70 - c60 != block['only70'] - block['only60']:
+            raise ValueError(f'dev.{block_name} discordant pair counts do not match net delta')
+        expected_delta = 100.0 * (c70 - c60) / n
+        if not math.isclose(block['delta_70_minus_60_pp'], expected_delta, abs_tol=1e-9):
+            raise ValueError(f'dev.{block_name} delta_70_minus_60_pp mismatch')
+        lo, hi = block['paired_bootstrap95_pp']
+        if not (lo <= expected_delta + 1e-9 and expected_delta <= hi + 1e-9):
+            raise ValueError(f'dev.{block_name} delta outside reported bootstrap CI')
+        if not (0.0 <= block['mcnemar_exact_two_sided_p'] <= 1.0):
+            raise ValueError(f'dev.{block_name} McNemar p-value out of [0, 1]')
+
+    for dom in ('code_dev', 'logic_dev'):
+        block = dev['code_logic_128'][dom]
+        n = block['n']
+        c60, c70 = block['correct_60'], block['correct_70']
+        t60, t70 = block['truncated_60'], block['truncated_70']
+        if n <= 0 or not (0 <= c60 <= n and 0 <= c70 <= n and 0 <= t60 <= n and 0 <= t70 <= n):
+            raise ValueError(f'dev.code_logic_128.{dom} counts out of range')
+        if c70 - c60 != block['only_70'] - block['only_60']:
+            raise ValueError(f'dev.code_logic_128.{dom} discordant counts mismatch')
+        expected_delta = 100.0 * (c70 - c60) / n
+        if not math.isclose(block['delta_70_minus_60_pp'], expected_delta, abs_tol=1e-9):
+            raise ValueError(f'dev.code_logic_128.{dom} delta_70_minus_60_pp mismatch')
+        lo, hi = block['paired_bootstrap95_pp']
+        if not (lo <= expected_delta + 1e-9 and expected_delta <= hi + 1e-9):
+            raise ValueError(f'dev.code_logic_128.{dom} delta outside reported bootstrap CI')
+
+    for name, b in scores['benchmarks'].items():
+        for field in ('paper_base_pct', 'paper_62_pct', 'local_70_original_pct', 'local_70_review_pct'):
+            _require_pct(b[field], f'{name}.{field}')
+        sq, sa, ga, ta = b['scored_questions'], b['scored_answers'], b['generated_answers'], b['truncated_answers']
+        sampling = b['local_original_sampling']
+        if sq <= 0 or sa <= 0 or ga < sa or not (0 <= ta <= ga):
+            raise ValueError(f'benchmarks.{name} invalid question/answer/truncation counts')
+        if sampling['n'] * sampling['samples'] != ga:
+            raise ValueError(f'benchmarks.{name} sampling n*samples != generated_answers')
+        if sq * sampling['samples'] != sa:
+            raise ValueError(f'benchmarks.{name} scored_questions*samples != scored_answers')
+        if 'diagnostic_retest' in b:
+            retest = b['diagnostic_retest']
+            if retest['n'] != sa or not (0 <= retest['correct'] <= retest['n']):
+                raise ValueError(f'benchmarks.{name}.diagnostic_retest invalid counts')
+            expected_retest = 100.0 * retest['correct'] / retest['n']
+            if not math.isclose(retest['score_pct'], expected_retest, abs_tol=1e-9):
+                raise ValueError(f'benchmarks.{name}.diagnostic_retest score_pct mismatch')
+        if 'local_fixture' in b:
+            lf = b['local_fixture']
+            if lf['scored_questions'] != sq or not (0 <= lf['full_credit_n'] <= sq):
+                raise ValueError(f'benchmarks.{name}.local_fixture invalid counts')
+            expected_full = 100.0 * lf['full_credit_n'] / sq
+            if not math.isclose(lf['full_credit_pct'], expected_full, abs_tol=1e-9):
+                raise ValueError(f'benchmarks.{name}.local_fixture full_credit_pct mismatch')
+            if not math.isclose(lf['full_credit_pct'] + lf['partial_credit_pp'], b['local_70_original_pct'], abs_tol=1e-9):
+                raise ValueError(f'benchmarks.{name}.local_fixture full+partial != local_70_original_pct')
+
+
 def main():
     for required in REQUIRED_FILES:
         if not (ROOT / required).is_file():
@@ -105,11 +218,10 @@ def main():
     validate_registry(rows, registry, digest(code_dev))
 
     scores = read_json(RESULTS)
-    if scores['checkpoint_step'] != 70 or set(scores['benchmarks']) != BENCHMARKS:
-        raise ValueError('The closing score record must describe step 70 and the nine benchmarks')
+    verify_scores_record(scores)
 
     verify_no_hardcoding()
-    print('Verified community files, protected data, dev sets, Docker comparator registry, nine score records, and zero hardcoding.')
+    print('Verified community files, protected data, dev sets, Docker comparator registry, nine score records (schema & internal arithmetic), and zero hardcoding.')
 
 
 if __name__ == '__main__':

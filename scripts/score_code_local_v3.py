@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Score local dev candidates or official EvalPlus suites inside Docker sandboxes."""
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -11,10 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from src.data.code_sandbox_v2 import DEFAULT_IMAGE
+from src.evaluation.evalplus_v2 import SCORING_PROTOCOL_VERSION, summarize_eval_results
 
 ROOT = Path(__file__).resolve().parents[1]
 CODE_DEV = 'data/project2_release_v5_20261108/release/project2_code_dev.jsonl'
 REGISTRY = 'data/evaluation/reviewed_comparators.json'
+CODE_DEV_PROTOCOL_VERSION = 'code-dev-docker-v2'
+EVALPLUS_PROTOCOL_VERSION = SCORING_PROTOCOL_VERSION
 OFFICIAL = {
     'humanevalplus': ('humaneval', 'data/code_benchmarks/official/HumanEvalPlus-v0.1.10.jsonl'),
     'mbppplus': ('mbpp', 'data/code_benchmarks/official/MbppPlus-v0.2.0.jsonl'),
@@ -67,19 +71,91 @@ def naming(source):
     return 'local', model
 
 
-def copy_local_candidates(source, target):
-    """Copy <suite>.candidates.jsonl from a local evaluation folder."""
-    target.mkdir(parents=True, exist_ok=True)
-    local = Path(os.path.expanduser(source))
+def file_sha256(path):
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def copy_suite_candidate(local_dir, target_dir, suite):
+    """Copy one requested <suite>.candidates.jsonl without touching other suites."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    src = Path(local_dir) / f'{suite}.candidates.jsonl'
+    dst = target_dir / f'{suite}.candidates.jsonl'
+    shutil.copyfile(src, dst)
+    return dst
+
+
+def suite_expected_identity(suite, candidate_path, *, code_image, evalplus_image, samples_per_task, root=ROOT):
+    cand_sha = file_sha256(candidate_path)
+    if suite == 'code_dev':
+        return {
+            'scoring_protocol_version': CODE_DEV_PROTOCOL_VERSION,
+            'candidate_sha256': cand_sha,
+            'image_id': code_image or DEFAULT_IMAGE,
+        }
+    _, official_rel = OFFICIAL[suite]
+    official_path = Path(root) / official_rel
+    return {
+        'scoring_protocol_version': EVALPLUS_PROTOCOL_VERSION,
+        'candidate_sha256': cand_sha,
+        'samples_per_task': samples_per_task,
+        'dataset_sha256': file_sha256(official_path) if official_path.is_file() else None,
+        'image_id': evalplus_image,
+    }
+
+
+def plan_suite_actions(local_dir, requested_suites, existing_suites, *,
+                       code_image, evalplus_image, samples_per_task, force=False, root=ROOT):
+    """Pre-flight per-suite reuse and conflict check before any candidate copy or scoring."""
+    local = Path(os.path.expanduser(local_dir))
     if not local.is_dir():
         raise ScoreError(f'Candidate folder not found: {local}')
-    found = []
-    for suite in SUITES:
-        name = f'{suite}.candidates.jsonl'
-        if (local / name).is_file():
-            shutil.copyfile(local / name, target / name)
-            found.append(suite)
-    return found
+    actions = {}
+    conflicts = []
+    for suite in requested_suites:
+        cand = local / f'{suite}.candidates.jsonl'
+        if not cand.is_file():
+            actions[suite] = ('missing', None)
+            continue
+        if suite in OFFICIAL and not evalplus_image:
+            actions[suite] = ('skip_no_image', None)
+            continue
+        expected = suite_expected_identity(
+            suite, cand,
+            code_image=code_image,
+            evalplus_image=evalplus_image,
+            samples_per_task=samples_per_task,
+            root=root,
+        )
+        if suite in OFFICIAL and expected['dataset_sha256'] is None:
+            actions[suite] = ('skip_no_dataset', expected)
+            continue
+        prev = existing_suites.get(suite)
+        if isinstance(prev, dict) and prev.get('status') in ('scored', 'executed'):
+            if force:
+                actions[suite] = ('score', expected)
+                continue
+            missing_keys = [k for k in expected if k not in prev]
+            mismatched = [
+                f'{k}: existing={prev.get(k)!r} vs requested={v!r}'
+                for k, v in expected.items()
+                if k in prev and prev.get(k) != v
+            ]
+            if not missing_keys and not mismatched:
+                actions[suite] = ('reuse', expected)
+            else:
+                reasons = []
+                if missing_keys:
+                    reasons.append('legacy record missing identity fields ' + ', '.join(missing_keys))
+                if mismatched:
+                    reasons.extend(mismatched)
+                conflicts.append(
+                    f'{suite}: existing scored record conflicts with current request ({"; ".join(reasons)}). '
+                    'Pass --force to re-score this suite or specify a fresh --scores-root.'
+                )
+        else:
+            actions[suite] = ('score', expected)
+    return actions, conflicts
 
 
 def score_code_dev(candidates, out, image):
@@ -132,9 +208,10 @@ def score_code_dev(candidates, out, image):
     }
 
 
-def score_evalplus(suite, candidates, out, image):
+def score_evalplus(suite, candidates, out, image, samples_per_task=1, root=ROOT):
     dataset, official = OFFICIAL[suite]
-    if not (ROOT / official).is_file():
+    official_path = Path(root) / official
+    if not official_path.is_file():
         return {'status': 'skipped', 'reason': f'{official} missing; run python -m scripts.restore_official_benchmarks'}
     if out.exists():
         shutil.rmtree(out)
@@ -147,6 +224,7 @@ def score_evalplus(suite, candidates, out, image):
         '--predictions', str(candidates),
         '--output-dir', str(out),
         '--image-id', image,
+        '--samples-per-task', str(samples_per_task),
         '--execute-docker',
     ]
     result = run(cmd, log=out / 'evaluate.log', timeout=4 * 3600)
@@ -154,6 +232,8 @@ def score_evalplus(suite, candidates, out, image):
     summary = {
         'status': 'failed' if result.returncode else 'executed',
         'exit_code': result.returncode,
+        'scoring_protocol_version': EVALPLUS_PROTOCOL_VERSION,
+        'samples_per_task': samples_per_task,
         'image_id': image,
         'log': f'{suite}/evaluate.log',
     }
@@ -168,19 +248,18 @@ def score_evalplus(suite, candidates, out, image):
         )
     found = sorted(out.glob('*eval_results.json'))
     if found:
-        evaluated = json.loads(found[0].read_text(encoding='utf-8')).get('eval', {})
-        tasks = len(evaluated)
-        base = sum(1 for runs in evaluated.values() if runs and runs[0].get('base_status') == 'pass')
-        plus = sum(
-            1 for runs in evaluated.values()
-            if runs and runs[0].get('base_status') == 'pass' and runs[0].get('plus_status') == 'pass'
-        )
-        summary.update(
-            results_file=f'{suite}/{found[0].name}',
-            tasks=tasks,
-            pass_at_1_base=base / tasks if tasks else None,
-            pass_at_1_plus=plus / tasks if tasks else None,
-        )
+        evaluated = json.loads(found[0].read_text(encoding='utf-8')).get('eval')
+        expected_task_ids = [
+            json.loads(line)['task_id']
+            for line in official_path.read_text(encoding='utf-8').splitlines()
+            if line.strip()
+        ]
+        try:
+            agg = summarize_eval_results(evaluated, expected_task_ids, samples_per_task=samples_per_task)
+        except ValueError as error:
+            summary.update(status='failed', error=str(error), results_file=f'{suite}/{found[0].name}')
+        else:
+            summary.update(results_file=f'{suite}/{found[0].name}', **agg)
     elif summary['status'] == 'executed':
         summary['status'] = 'executed_without_results_file'
     return summary
@@ -200,12 +279,18 @@ def main(argv=None):
     p.add_argument('--scores-root',
                    default=os.environ.get('LATENT_MOPD_SCORES_ROOT', os.environ.get('OPD_SCORES_ROOT', 'runs/scores')),
                    help='Output directory for scoring artifacts (default: runs/scores)')
-    p.add_argument('--force', action='store_true', help='Re-score even if scores.json already exists')
+    p.add_argument('--samples-per-task', type=int, default=1,
+                   help='Candidates per task for EvalPlus suites (default: 1)')
+    p.add_argument('--force', action='store_true', help='Re-score requested suites even if matching/conflicting scores exist')
     a = p.parse_args(argv)
+    if a.samples_per_task < 1:
+        p.error('--samples-per-task must be positive')
     for image in (a.code_image, a.evalplus_image):
         if image and not image.startswith('sha256:'):
             p.error(f'image IDs must start with sha256:, got {image!r}')
     wants_official = [s for s in a.suites if s in OFFICIAL]
+    if a.samples_per_task > 1 and not wants_official:
+        p.error('--samples-per-task > 1 is only supported for EvalPlus suites (humanevalplus, mbppplus)')
     if wants_official and not a.evalplus_image:
         say('no --evalplus-image: humanevalplus and mbppplus are skipped (build scripts/docker/evalplus-0.3.1.Dockerfile)')
     images = {
@@ -221,40 +306,72 @@ def main(argv=None):
     for source in a.sources:
         group, model = naming(source)
         out = root / group / model
-        if (out / 'scores.json').is_file() and not a.force:
-            say(f'{source}: already scored in {out} (use --force to score again)')
-            continue
-        try:
-            found = copy_local_candidates(source, out / 'candidates')
-        except ScoreError as error:
-            say(f'FAILED: {error}')
-            status = 1
-            continue
-        if not found:
-            say(f'{source}: no <suite>.candidates.jsonl files found')
-            status = 1
-            continue
         existing_scores = (
             json.loads((out / 'scores.json').read_text(encoding='utf-8'))
             if (out / 'scores.json').is_file() else {}
         )
+        existing_suites = dict(existing_scores.get('suites', {}))
+        try:
+            actions, conflicts = plan_suite_actions(
+                source, a.suites, existing_suites,
+                code_image=a.code_image,
+                evalplus_image=a.evalplus_image,
+                samples_per_task=a.samples_per_task,
+                force=a.force,
+            )
+        except ScoreError as error:
+            say(f'FAILED: {error}')
+            status = 1
+            continue
+        if conflicts:
+            for conflict in conflicts:
+                say(f'CONFLICT ({source}): {conflict}')
+            status = 1
+            continue
+        if all(act == 'missing' for act, _ in actions.values()):
+            say(f'{source}: no requested <suite>.candidates.jsonl files found')
+            status = 1
+            continue
+        if all(act == 'reuse' for act, _ in actions.values()):
+            say(f'{source}: all requested suites already match verified scores in {out} (use --force to re-score)')
+            continue
+        out.mkdir(parents=True, exist_ok=True)
         scores = {
             'source': str(source),
             'scored_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-            'suites': existing_scores.get('suites', {}),
+            'suites': existing_suites,
         }
+        local_dir = Path(os.path.expanduser(source))
         for suite in a.suites:
-            candidates = out / 'candidates' / f'{suite}.candidates.jsonl'
-            if suite not in found:
-                scores['suites'][suite] = {'status': 'no candidates'}
-            elif suite == 'code_dev':
-                say(f'{model}: code_dev ...')
-                scores['suites'][suite] = score_code_dev(candidates, out / 'code_dev', a.code_image)
-            elif not a.evalplus_image:
-                scores['suites'][suite] = {'status': 'skipped', 'reason': 'no EvalPlus image'}
+            action, expected = actions[suite]
+            if action == 'reuse':
+                say(f'{model}: {suite}: reused verified existing score')
+                continue
+            if action == 'missing':
+                scores['suites'][suite] = {'status': 'no candidates', 'source': str(source)}
+            elif action == 'skip_no_image':
+                scores['suites'][suite] = {'status': 'skipped', 'reason': 'no EvalPlus image', 'source': str(source)}
+            elif action == 'skip_no_dataset':
+                _, official = OFFICIAL[suite]
+                scores['suites'][suite] = {
+                    'status': 'skipped',
+                    'reason': f'{official} missing; run python -m scripts.restore_official_benchmarks',
+                    'source': str(source),
+                }
             else:
-                say(f'{model}: {suite} ...')
-                scores['suites'][suite] = score_evalplus(suite, candidates, out / suite, a.evalplus_image)
+                candidates = copy_suite_candidate(local_dir, out / 'candidates', suite)
+                if suite == 'code_dev':
+                    say(f'{model}: code_dev ...')
+                    entry = score_code_dev(candidates, out / 'code_dev', a.code_image)
+                else:
+                    say(f'{model}: {suite} (n={a.samples_per_task}) ...')
+                    entry = score_evalplus(
+                        suite, candidates, out / suite, a.evalplus_image,
+                        samples_per_task=a.samples_per_task,
+                    )
+                entry.update(expected)
+                entry['source'] = str(source)
+                scores['suites'][suite] = entry
             say(f'{model}: {suite}: {json.dumps(scores["suites"][suite], ensure_ascii=False)[:300]}')
             if scores['suites'][suite].get('status') == 'failed':
                 status = 1
