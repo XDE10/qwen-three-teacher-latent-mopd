@@ -550,9 +550,10 @@ def test_b2_evalplus_command_uses_readonly_input_tmpfs_and_private_export(tmp_pa
 
     mounts = [command[index + 1] for index, value in enumerate(command) if value == '--mount']
     assert any(value.startswith('/results:rw,') and 'size=128m' in value and 'mode=0700' in value for value in command)
-    assert f'source={samples.resolve().as_posix()},target=/results/samples.jsonl,readonly' in mounts
-    assert all(value.endswith(',readonly') for value in mounts)
-    assert not any(value.endswith('target=/results') for value in mounts)
+    assert mounts == [
+        f'type=bind,source={samples.resolve().as_posix()},target=/results/samples.jsonl,readonly',
+        f'type=bind,source={official.resolve().as_posix()},target=/dataset.jsonl,readonly',
+    ]
     assert command[command.index('--cap-add') + 1] == 'SETUID'
     assert 'SETGID' in command
     assert '--user' not in command
