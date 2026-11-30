@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,12 @@ from pathlib import Path
 
 from src.data.code_sandbox_v2 import DEFAULT_IMAGE
 from src.evaluation.benchmark_inputs import read_jsonl, verify_official_code_benchmark
-from src.evaluation.evalplus_v2 import SCORING_PROTOCOL_VERSION, summarize_eval_results
+from src.evaluation.evalplus_v2 import (
+    EVALPLUS_RESULTS_FILE,
+    MAX_EVALPLUS_RESULTS_BYTES,
+    SCORING_PROTOCOL_VERSION,
+    summarize_eval_results,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CODE_DEV = 'data/project2_release_v5_20261108/release/project2_code_dev.jsonl'
@@ -80,6 +86,35 @@ def naming(source):
 def file_sha256(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def read_exact_evalplus_result(path):
+    """Read one bounded regular result without following a replaceable pathname."""
+    path = Path(path)
+    before = os.lstat(path)
+    if not stat.S_ISREG(before.st_mode):
+        raise ScoreError('EvalPlus result must be a regular file')
+    if before.st_size <= 0 or before.st_size > MAX_EVALPLUS_RESULTS_BYTES:
+        raise ScoreError('EvalPlus result violates the byte limit')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise ScoreError('EvalPlus result changed during import')
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            data = stream.read(MAX_EVALPLUS_RESULTS_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_EVALPLUS_RESULTS_BYTES:
+        raise ScoreError('EvalPlus result violates the byte limit')
+    try:
+        document = json.loads(data.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ScoreError(f'EvalPlus result is not valid JSON: {error}') from error
+    if not isinstance(document, dict):
+        raise ScoreError('EvalPlus result must be a JSON object')
+    return document
 
 
 @contextmanager
@@ -416,8 +451,6 @@ def score_evalplus(suite, candidates, out, image, samples_per_task=1, root=None)
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    if os.name != 'nt':
-        out.chmod(0o777)
     cmd = [
         sys.executable, '-m', 'scripts.evaluate_evalplus_v2',
         '--dataset', dataset,
@@ -446,16 +479,16 @@ def score_evalplus(suite, candidates, out, image, samples_per_task=1, root=None)
             resource_protocol=identity.get('resource_protocol', 'legacy-fixed-1g'),
             core_dump_limit_bytes=identity.get('core_dump_limit_bytes'),
         )
-    found = sorted(out.glob('*eval_results.json'))
-    if found:
-        evaluated = json.loads(found[0].read_text(encoding='utf-8')).get('eval')
+    result_path = out / EVALPLUS_RESULTS_FILE
+    if os.path.lexists(result_path):
         expected_task_ids = [row['task_id'] for row in read_jsonl(official_path)]
         try:
+            evaluated = read_exact_evalplus_result(result_path).get('eval')
             agg = summarize_eval_results(evaluated, expected_task_ids, samples_per_task=samples_per_task)
-        except ValueError as error:
-            summary.update(status='failed', error=str(error), results_file=f'{suite}/{found[0].name}')
+        except (OSError, ScoreError, ValueError) as error:
+            summary.update(status='failed', error=str(error), results_file=f'{suite}/{EVALPLUS_RESULTS_FILE}')
         else:
-            summary.update(results_file=f'{suite}/{found[0].name}', **agg)
+            summary.update(results_file=f'{suite}/{EVALPLUS_RESULTS_FILE}', **agg)
     elif summary['status'] == 'executed':
         summary['status'] = 'executed_without_results_file'
     return summary
