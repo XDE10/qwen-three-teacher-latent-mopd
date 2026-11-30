@@ -530,6 +530,76 @@ def test_b1_direct_scoring_clis_return_nonzero_on_docker_failure(tmp_path, monke
 
 
 # ---------------------------------------------------------------------------
+# B2: EvalPlus candidates cannot write the trusted host result channel
+# ---------------------------------------------------------------------------
+
+
+def test_b2_evalplus_command_uses_readonly_input_tmpfs_and_private_export(tmp_path):
+    from scripts.evaluate_evalplus_v2 import _split_result_frame
+    from src.evaluation.evalplus_v2 import (
+        EVALPLUS_RESULT_FRAME,
+        EVALPLUS_RESULTS_FILE,
+        docker_command,
+    )
+
+    samples = tmp_path / 'samples.jsonl'
+    official = tmp_path / 'official.jsonl'
+    samples.write_text('{}\n', encoding='utf-8')
+    official.write_text('{}\n', encoding='utf-8')
+    command = docker_command('sha256:' + 'a' * 64, 'mbpp', samples, official)
+
+    mounts = [command[index + 1] for index, value in enumerate(command) if value == '--mount']
+    assert any(value.startswith('/results:rw,') and 'size=128m' in value and 'mode=0700' in value for value in command)
+    assert f'source={samples.resolve().as_posix()},target=/results/samples.jsonl,readonly' in mounts
+    assert all(value.endswith(',readonly') for value in mounts)
+    assert not any(value.endswith('target=/results') for value in mounts)
+    assert command[command.index('--cap-add') + 1] == 'SETUID'
+    assert 'SETGID' in command
+    assert '--user' not in command
+
+    entry = command[command.index('-c') + 1]
+    assert 'os.register_at_fork(after_in_child=_isolate_forked_child)' in entry
+    assert 'os.set_inheritable(_result_fd, False)' in entry
+    assert 'os.setuid(65534)' in entry and 'os.setgid(65534)' in entry
+    assert "('CapPrm', 'CapEff', 'CapAmb')" in entry
+    assert "mp.set_start_method('fork', force=True)" in entry
+    assert "os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)" in entry
+
+    result = json.dumps({'eval': {'Mbpp/1': [{'base_status': 'pass', 'plus_status': 'pass'}]}}).encode()
+    log, imported = _split_result_frame(b'evaluator log' + EVALPLUS_RESULT_FRAME + str(len(result)).encode() + b'\n' + result)
+    assert log == b'evaluator log'
+    assert imported == result
+    assert EVALPLUS_RESULTS_FILE == 'samples_eval_results.json'
+
+
+def test_b2_evalplus_import_uses_one_bounded_regular_filename(tmp_path, monkeypatch):
+    from scripts import score_code_local_v3 as scorer
+
+    forged = tmp_path / '000_eval_results.json'
+    forged.write_text('{"eval": {"forged": []}}', encoding='utf-8')
+    expected = tmp_path / scorer.EVALPLUS_RESULTS_FILE
+    expected.write_text('{"eval": {"Mbpp/1": []}}', encoding='utf-8')
+    assert scorer.read_exact_evalplus_result(expected)['eval'] == {'Mbpp/1': []}
+
+    expected.unlink()
+    if os.name != 'nt':
+        expected.symlink_to(forged)
+        with pytest.raises(scorer.ScoreError, match='regular file'):
+            scorer.read_exact_evalplus_result(expected)
+        expected.unlink()
+
+    expected.mkdir()
+    with pytest.raises(scorer.ScoreError, match='regular file'):
+        scorer.read_exact_evalplus_result(expected)
+
+    expected.rmdir()
+    expected.write_bytes(b'0123456789')
+    monkeypatch.setattr(scorer, 'MAX_EVALPLUS_RESULTS_BYTES', 8)
+    with pytest.raises(scorer.ScoreError, match='byte limit'):
+        scorer.read_exact_evalplus_result(expected)
+
+
+# ---------------------------------------------------------------------------
 # B3: build_identity supports external --assets-dir outside repo_root
 # ---------------------------------------------------------------------------
 
