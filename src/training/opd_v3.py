@@ -38,6 +38,7 @@ DOMAINS = ('math', 'code')
 NORMALIZATIONS = ('token_mean', 'sequence_mean', 'domain_token_mean')
 SCHEDULES = ('mixed', 'blocked')
 ENGINES = ('hf_generation_copy', 'hf_peft')
+ENGINE_STATE_SCHEMA = 'opd-engine-state-v1'
 LORA_TARGETS = ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj']
 DEFAULTS = {
     'schedule': {'type': 'mixed'},
@@ -497,18 +498,107 @@ def lr_lambda(c):
 def rng_state():
     import numpy as np
     import torch
-    return {'python_rng': random.getstate(), 'numpy_rng': np.random.get_state(), 'torch_rng': torch.get_rng_state(),
-            'cuda_rng': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+
+    python_version, python_values, python_gauss = random.getstate()
+    numpy_algorithm, numpy_keys, numpy_position, numpy_has_gauss, numpy_cached_gaussian = np.random.get_state()
+    return {
+        'python_rng': {
+            'version': int(python_version),
+            'state': [int(value) for value in python_values],
+            'gauss': float(python_gauss) if python_gauss is not None else None,
+        },
+        'numpy_rng': {
+            'algorithm': numpy_algorithm,
+            'keys': torch.from_numpy(numpy_keys.astype('int64', copy=True)),
+            'position': int(numpy_position),
+            'has_gauss': int(numpy_has_gauss),
+            'cached_gaussian': float(numpy_cached_gaussian),
+        },
+        'torch_rng': torch.get_rng_state(),
+        'cuda_rng': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+    }
+
+
+def engine_state(payload):
+    """Build a weights-only-compatible optimizer/RNG checkpoint payload."""
+    reserved = {'engine_state_schema', 'python_rng', 'numpy_rng', 'torch_rng', 'cuda_rng'}
+    if not isinstance(payload, dict) or reserved.intersection(payload):
+        raise ValueError('Engine state payload contains a reserved or invalid field')
+    return {'engine_state_schema': ENGINE_STATE_SCHEMA, **payload, **rng_state()}
+
+
+def _validate_rng_state(saved):
+    import torch
+
+    python_rng = saved.get('python_rng')
+    if (not isinstance(python_rng, dict)
+            or set(python_rng) != {'version', 'state', 'gauss'}
+            or type(python_rng['version']) is not int
+            or python_rng['version'] != 3
+            or not isinstance(python_rng['state'], list)
+            or len(python_rng['state']) != 625
+            or any(type(value) is not int for value in python_rng['state'])
+            or any(not 0 <= value <= 0xffffffff for value in python_rng['state'][:-1])
+            or not 0 <= python_rng['state'][-1] <= 624
+            or (python_rng['gauss'] is not None and type(python_rng['gauss']) is not float)):
+        raise ValueError('Invalid Python RNG checkpoint state')
+
+    numpy_rng = saved.get('numpy_rng')
+    if (not isinstance(numpy_rng, dict)
+            or set(numpy_rng) != {'algorithm', 'keys', 'position', 'has_gauss', 'cached_gaussian'}
+            or numpy_rng['algorithm'] != 'MT19937'
+            or not isinstance(numpy_rng['keys'], torch.Tensor)
+            or numpy_rng['keys'].dtype != torch.int64
+            or tuple(numpy_rng['keys'].shape) != (624,)
+            or bool((numpy_rng['keys'] < 0).any())
+            or bool((numpy_rng['keys'] > 0xffffffff).any())
+            or type(numpy_rng['position']) is not int
+            or not 0 <= numpy_rng['position'] <= 624
+            or type(numpy_rng['has_gauss']) is not int
+            or numpy_rng['has_gauss'] not in (0, 1)
+            or type(numpy_rng['cached_gaussian']) is not float):
+        raise ValueError('Invalid NumPy RNG checkpoint state')
+
+    def valid_torch_rng(value):
+        return (isinstance(value, torch.Tensor) and value.dtype == torch.uint8
+                and value.ndim == 1 and value.numel() > 0)
+
+    if not valid_torch_rng(saved.get('torch_rng')):
+        raise ValueError('Invalid Torch RNG checkpoint state')
+    cuda_rng = saved.get('cuda_rng')
+    if cuda_rng is not None and (not isinstance(cuda_rng, list) or not cuda_rng
+                                 or any(not valid_torch_rng(value) for value in cuda_rng)):
+        raise ValueError('Invalid CUDA RNG checkpoint state')
+
+
+def load_engine_state(path, *, required, mmap=False):
+    """Load tensors and primitives only; never allow pickle globals from a checkpoint."""
+    import torch
+
+    saved = torch.load(path, map_location='cpu', weights_only=True, mmap=mmap)
+    if not isinstance(saved, dict) or saved.get('engine_state_schema') != ENGINE_STATE_SCHEMA:
+        raise ValueError('Unsupported checkpoint engine state schema')
+    missing = [key for key in required if key not in saved]
+    if missing:
+        raise ValueError('Checkpoint is missing ' + ', '.join(missing))
+    _validate_rng_state(saved)
+    return saved
 
 
 def restore_rng(saved):
     import numpy as np
     import torch
-    random.setstate(saved['python_rng'])
-    np.random.set_state(saved['numpy_rng'])
-    torch.set_rng_state(saved['torch_rng'])
+
+    _validate_rng_state(saved)
+    python_rng = saved['python_rng']
+    random.setstate((python_rng['version'], tuple(python_rng['state']), python_rng['gauss']))
+    numpy_rng = saved['numpy_rng']
+    np.random.set_state((numpy_rng['algorithm'],
+                         numpy_rng['keys'].cpu().numpy().astype('uint32', copy=True),
+                         numpy_rng['position'], numpy_rng['has_gauss'], numpy_rng['cached_gaussian']))
+    torch.set_rng_state(saved['torch_rng'].cpu())
     if saved.get('cuda_rng') is not None and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(saved['cuda_rng'])
+        torch.cuda.set_rng_state_all([state.cpu() for state in saved['cuda_rng']])
 
 
 def save_checkpoint(path, trainer, identity, telemetry):
@@ -517,9 +607,12 @@ def save_checkpoint(path, trainer, identity, telemetry):
     path = Path(path)
     path.mkdir(parents=True, exist_ok=False)
     trainer.student.save_pretrained(path / 'student', safe_serialization=True)
-    torch.save({'optimizer': trainer.optimizer.state_dict(), 'scheduler': trainer.scheduler.state_dict(),
-                'state': trainer.state, 'samplers': {d: s.state() for d, s in trainer.samplers.items()},
-                **rng_state()}, path / 'engine.pt')
+    torch.save(engine_state({
+        'optimizer': trainer.optimizer.state_dict(),
+        'scheduler': trainer.scheduler.state_dict(),
+        'state': trainer.state,
+        'samplers': {d: s.state() for d, s in trainer.samplers.items()},
+    }), path / 'engine.pt')
     write(path / 'run_identity.json', identity)
     write(path / 'telemetry.json', telemetry)
     seal_checkpoint(path)
@@ -619,8 +712,15 @@ def run(config_path, output_root=None, stop_at_step=None, resume_from=None):
         print(f"[opd-v3] resume from {c['resume_from_checkpoint'] or 'scratch (no valid checkpoint)'}", flush=True)
     saved = None
     if c.get('resume_from_checkpoint'):
-        validate_checkpoint(c['resume_from_checkpoint'], identity)  # all files verified BEFORE torch.load
-        saved = torch.load(Path(c['resume_from_checkpoint']) / 'engine.pt', map_location='cpu', weights_only=False)
+        validate_checkpoint(c['resume_from_checkpoint'], identity)
+        saved = load_engine_state(
+            Path(c['resume_from_checkpoint']) / 'engine.pt',
+            required=('optimizer', 'scheduler', 'state', 'samplers'),
+        )
+        if any(not isinstance(saved[key], dict) for key in ('optimizer', 'scheduler', 'state', 'samplers')):
+            raise ValueError('Invalid checkpoint engine state structure')
+        if type(saved['state'].get('step')) is not int:
+            raise ValueError('Invalid checkpoint training step')
     prepare_output(
         out, identity, saved['state']['step'] if saved else None, c['resume_policy'],
         metrics_contract='monotonic',
