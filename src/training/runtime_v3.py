@@ -249,14 +249,17 @@ def prepare_output(out, identity, resume_step=None, policy='reject', *, metrics_
             metrics_tmp = None
             phase_tmp = None
             archive = None
+            replaced_logs = []
+            moved_checkpoints = []
             try:
                 # Stage and verify replacement logs BEFORE archiving or mutating live paths.
                 if rewrite_metrics:
                     metrics_tmp = _stage_jsonl_temp(log, prefix_rows)
                 if rewrite_phase:
                     phase_tmp = _stage_jsonl_temp(phase_log, phase_prefix_rows)
-                archive = out / f'resume_archive_{time.time_ns()}_{uuid.uuid4().hex[:8]}'
-                archive.mkdir()
+                archive_dir = out / f'resume_archive_{time.time_ns()}_{uuid.uuid4().hex[:8]}'
+                archive_dir.mkdir()
+                archive = archive_dir
                 if rewrite_metrics:
                     shutil.copy2(log, archive / log.name)
                 if rewrite_phase:
@@ -270,11 +273,22 @@ def prepare_output(out, identity, resume_step=None, policy='reject', *, metrics_
                 if metrics_tmp is not None:
                     os.replace(metrics_tmp, log)
                     metrics_tmp = None
+                    replaced_logs.append(log)
                 if phase_tmp is not None:
                     os.replace(phase_tmp, phase_log)
                     phase_tmp = None
+                    replaced_logs.append(phase_log)
                 for p in later:
                     p.rename(archive / p.name)
+                    moved_checkpoints.append(p)
+            except Exception:
+                if archive is not None and archive.is_dir():
+                    for path in reversed(moved_checkpoints):
+                        (archive / path.name).rename(path)
+                    for path in reversed(replaced_logs):
+                        os.replace(archive / path.name, path)
+                    shutil.rmtree(archive)
+                raise
             finally:
                 if metrics_tmp is not None and metrics_tmp.exists():
                     metrics_tmp.unlink()

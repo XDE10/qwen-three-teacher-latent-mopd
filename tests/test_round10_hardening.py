@@ -357,6 +357,8 @@ def test_a5_b2_scorer_blocks_toctou_measured_mismatch_worker_change_and_resolves
 
     def fake_code_dev_ok(candidates, out, image):
         seen_paths.append((Path(candidates).is_absolute(), Path(out).is_absolute()))
+        out.mkdir()
+        (out / 'student.json').write_text('{}', encoding='utf-8')
         return {
             'status': 'scored', 'tasks': 1, 'passed': 1, 'pass_rate': 1.0,
             'dataset_sha256': scorer.file_sha256(code_dev),

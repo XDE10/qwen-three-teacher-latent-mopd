@@ -62,6 +62,8 @@ LOGIC_TASKS = (
 )
 GYM_VERSION = '0.1.19'
 GYM_SEEDS = {'test': 4242, 'dev': 42430021, 'train': 42440021}
+TRAINING_FILES = tuple(f'{domain}_train.jsonl' for domain in DOMAINS)
+EVALUATION_FILES = ('logic_dev.jsonl', 'logic_test.jsonl')
 
 
 def parquet_rows(path, columns=None):
@@ -320,10 +322,17 @@ def verify_sealed_manifest_dir(folder, *, expected_schema, manifest_name):
     else:
         if not doc.get('approval', {}).get('approver'):
             raise ValueError(f'Release manifest {manifest_path} is missing approval.approver')
-        for req_name in (*doc.get('approved_training_files', ()), *doc.get('approved_evaluation_files', ()),
-                         doc.get('protected_dev_ids_file'), 'schedule.jsonl'):
-            if not req_name or req_name not in files:
-                raise ValueError(f'Release manifest {manifest_path} is missing required sealed file {req_name!r}')
+        for key, required in (('approved_training_files', TRAINING_FILES),
+                              ('approved_evaluation_files', EVALUATION_FILES)):
+            declared = doc.get(key)
+            if (not isinstance(declared, list) or len(declared) != len(required)
+                    or any(name not in declared for name in required)):
+                raise ValueError(f'Release manifest {manifest_path} must approve exactly {required} in {key}')
+        if doc.get('protected_dev_ids_file') != 'protected_ids.json':
+            raise ValueError(f'Release manifest {manifest_path} must use protected_ids.json')
+    for req_name in (*TRAINING_FILES, *EVALUATION_FILES, 'protected_ids.json', 'schedule.jsonl'):
+        if req_name not in files:
+            raise ValueError(f'Manifest {manifest_path} is missing required sealed file {req_name!r}')
     for name, meta in files.items():
         expected_sha = meta['sha256'] if isinstance(meta, dict) else meta
         target = folder / name
@@ -412,15 +421,13 @@ def approve(args):
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f'.staging-{output.name}-', dir=output.parent))
     try:
-        training = [f'{d}_train.jsonl' for d in DOMAINS]
-        evaluation = ['logic_dev.jsonl', 'logic_test.jsonl']
-        for name in training:
+        for name in TRAINING_FILES:
             write_rows(staging / name, ({**row, 'training_approved': True} for row in json_rows(candidate / name)))
-        for name in [*evaluation, 'protected_ids.json', 'schedule.jsonl']:
+        for name in (*EVALUATION_FILES, 'protected_ids.json', 'schedule.jsonl'):
             shutil.copyfile(candidate / name, staging / name)
         release = {**doc, 'schema': 'latent-mopd-three-release-1', 'candidate_sha256': args.candidate_sha256,
-                   'protected_dev_ids_file': 'protected_ids.json', 'approved_training_files': training,
-                   'approved_evaluation_files': evaluation,
+                   'protected_dev_ids_file': 'protected_ids.json', 'approved_training_files': list(TRAINING_FILES),
+                   'approved_evaluation_files': list(EVALUATION_FILES),
                    'files': {p.name: {'sha256': sha(p)} for p in staging.iterdir() if p.is_file()},
                    'approval': {'approver': args.approver, 'note': args.note,
                                 'timestamp_utc': datetime.now(timezone.utc).isoformat()}}

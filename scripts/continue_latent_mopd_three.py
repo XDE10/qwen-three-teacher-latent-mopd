@@ -41,6 +41,8 @@ def read_rows(path):
 
 
 def make_plan(manifest, target=DEFAULT_TARGET, prompts_per_step=DEFAULT_PROMPTS_PER_STEP):
+    if min(target, prompts_per_step) < 1:
+        raise ValueError('Continuation steps and prompts per step must be positive')
     manifest = Path(manifest)
     doc = json.loads(manifest.read_text(encoding='utf-8'))
     if not doc.get('approval', {}).get('approver'):
@@ -51,9 +53,6 @@ def make_plan(manifest, target=DEFAULT_TARGET, prompts_per_step=DEFAULT_PROMPTS_
     if not expected_schedule_sha or sha(prior_path) != expected_schedule_sha:
         raise ValueError('Schedule digest mismatch')
     prior_rows = read_rows(prior_path)
-    base_steps = len(prior_rows)
-    if target < base_steps:
-        raise ValueError(f'Continuation target ({target}) must be >= parent schedule ({base_steps})')
     protected_path = manifest.parent / doc['protected_dev_ids_file']
     if sha(protected_path) != doc['files'][protected_path.name]['sha256']:
         raise ValueError('Protected IDs digest mismatch')
@@ -73,17 +72,25 @@ def make_plan(manifest, target=DEFAULT_TARGET, prompts_per_step=DEFAULT_PROMPTS_
                 raise ValueError('Unapproved, duplicate, or protected training row')
             seen.add(sample)
         pools[domain] = rows
-    plan = []
-    for step in range(1, target + 1):
-        domain = DOMAINS[(step - 1) % 3]
-        offset = ((step - 1) // 3) * prompts_per_step
-        rows = pools[domain][offset:offset + prompts_per_step]
-        if len(rows) != prompts_per_step:
-            raise ValueError(f'Insufficient approved rows in domain={domain} for step={step}')
-        plan.append({'step': step, 'domain': domain, 'sample_ids': [r['sample_id'] for r in rows]})
-    if prior_rows != plan[:base_steps]:
+    def plan_from_pools(steps, width):
+        plan = []
+        for step in range(1, steps + 1):
+            domain = DOMAINS[(step - 1) % 3]
+            offset = ((step - 1) // 3) * width
+            rows = pools[domain][offset:offset + width]
+            if len(rows) != width:
+                raise ValueError(f'Insufficient approved rows in domain={domain} for step={step}')
+            plan.append({'step': step, 'domain': domain, 'sample_ids': [r['sample_id'] for r in rows]})
+        return plan
+
+    release_width = doc.get('prompts_per_step', DEFAULT_PROMPTS_PER_STEP)
+    if not prior_rows or prior_rows != plan_from_pools(len(prior_rows), release_width):
         raise ValueError('Continuation plan does not preserve the original schedule prefix')
-    return plan
+    return plan_from_pools(target, prompts_per_step)
+
+
+def serialize_plan(plan):
+    return ''.join(json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n' for row in plan).encode('utf-8')
 
 
 def derive_hard(parent_hard, child_hard, lineage, output, target=DEFAULT_TARGET):
@@ -250,13 +257,13 @@ def main(argv=None):
         parser.error(str(error))
     root = args.project_root.resolve()
     manifest = args.manifest if args.manifest.is_absolute() else (root / args.manifest)
-    plan = make_plan(manifest, args.target_step)
-    base_steps = len(read_rows(manifest.with_name('schedule.jsonl')))
     stop = args.stop_at_step if args.stop_at_step is not None else args.target_step
-    plan_bytes = ''.join(json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n' for row in plan).encode('utf-8')
-    if args.plan_output:
-        args.plan_output.write_bytes(plan_bytes)
     if args.plan_only:
+        plan = make_plan(manifest, args.target_step)
+        base_steps = min(len(read_rows(manifest.with_name('schedule.jsonl'))), len(plan))
+        plan_bytes = serialize_plan(plan)
+        if args.plan_output:
+            _write_bytes_atomic(args.plan_output, plan_bytes)
         print(json.dumps({
             'approved_plan_steps': len(plan),
             'parent_prefix_steps': base_steps,
@@ -291,6 +298,8 @@ def main(argv=None):
         raise ValueError('Unexpected parent experiment configuration')
     if Path(cfg['data_manifest']).resolve() != manifest.resolve():
         raise ValueError('Parent data_manifest differs from --manifest')
+    plan = make_plan(manifest, args.target_step, cfg['prompts'])
+    plan_bytes = serialize_plan(plan)
 
     tokenizer, tokenizer_path, audit = trainer.tokenizer_audit(Path(cfg['tokenizer_path']).parent)
     current = build_identity(cfg, parent['hard']['generation'], root, sources=trainer.SOURCE_FILES)
@@ -303,7 +312,7 @@ def main(argv=None):
                 or not prior.get('parent_step', parent_step) < parent_step):
             raise ValueError('Parent continuation lineage is inconsistent')
         prior_plan = make_plan(manifest, cfg['steps'], cfg['prompts'])
-        prior_bytes = ''.join(json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n' for row in prior_plan).encode('utf-8')
+        prior_bytes = serialize_plan(prior_plan)
         if hashlib.sha256(prior_bytes).hexdigest() != prior.get('schedule_sha256'):
             raise ValueError('Parent continuation schedule differs')
 
@@ -347,6 +356,8 @@ def main(argv=None):
     if completed > stop:
         raise ValueError('The derived run has already passed the requested stop')
 
+    if args.plan_output:
+        _write_bytes_atomic(args.plan_output, plan_bytes)
     output.mkdir(parents=True, exist_ok=True)
     copy_parent_telemetry_prefix(parent_path.parent, output, history_prefix, parent_step)
     if not existing_schedule.exists():
