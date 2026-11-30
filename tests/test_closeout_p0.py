@@ -247,12 +247,17 @@ def test_score_code_local_v3_incremental_reuse_and_conflict_rejection(tmp_path, 
 
     def fake_code_dev(candidates, out, image):
         calls.append(('code_dev', Path(candidates).read_text(encoding='utf-8')))
+        out.mkdir()
+        (out / 'student.json').write_text('{}', encoding='utf-8')
         return {'status': 'scored', 'tasks': 1, 'passed': 1, 'pass_rate': 1.0, 'image_id': image}
 
     def fake_evalplus(suite, candidates, out, image, samples_per_task=1, root=fake_root):
         calls.append((suite, samples_per_task, Path(candidates).read_text(encoding='utf-8')))
+        out.mkdir()
+        (out / 'samples_eval_results.json').write_text('{}', encoding='utf-8')
         return {
             'status': 'executed',
+            'results_file': f'{suite}/samples_eval_results.json',
             'tasks': 2,
             'samples_per_task': samples_per_task,
             'total_candidates': 2 * samples_per_task,
@@ -352,7 +357,6 @@ def test_score_code_local_v3_incremental_reuse_and_conflict_rejection(tmp_path, 
 
     # 10. --force failure (executed_without_results_file) on an existing valid suite must preserve old score, candidates & artifacts and return 1
     existing_artifact = out_dir / 'mbppplus' / 'samples_eval_results.json'
-    existing_artifact.parent.mkdir(parents=True, exist_ok=True)
     existing_artifact.write_text('{"preserved": true}\n', encoding='utf-8')
     prev_cand_bytes = (out_dir / 'candidates' / 'mbppplus.candidates.jsonl').read_bytes()
     (cand_dir / 'mbppplus.candidates.jsonl').write_text(
@@ -395,6 +399,7 @@ def test_score_code_local_v3_incremental_reuse_and_conflict_rejection(tmp_path, 
         (Path(out) / 'samples_eval_results.json').write_text('{"new_batch": true}\n', encoding='utf-8')
         return {
             'status': 'executed',
+            'results_file': f'{suite}/samples_eval_results.json',
             'tasks': 2,
             'samples_per_task': samples_per_task,
             'total_candidates': 2 * samples_per_task,

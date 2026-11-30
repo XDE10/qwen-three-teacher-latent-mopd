@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Score local dev candidates or official EvalPlus suites inside Docker sandboxes."""
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -10,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -79,12 +82,93 @@ def file_sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+@contextmanager
+def score_lock(out):
+    """Keep the lock file in place so all writers lock the same file."""
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / '.scores.lock').open('a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+
+            while True:
+                lock.seek(0)
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError as error:
+                    if error.errno != errno.EACCES:
+                        raise
+                    time.sleep(0.05)
+                else:
+                    break
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def read_suites(out):
+    scores_path = out / 'scores.json'
+    if not scores_path.is_file():
+        return {}
+    return json.loads(scores_path.read_text(encoding='utf-8')).get('suites', {})
+
+
+def is_scored(entry):
+    return isinstance(entry, dict) and entry.get('status') in ('scored', 'executed')
+
+
+def result_name(suite, entry):
+    path = entry.get('results_file', 'code_dev/student.json' if suite == 'code_dev' else None)
+    if not isinstance(path, str):
+        return None
+    rel = Path(path)
+    return rel.name if rel.parent == Path(suite) and rel.name else None
+
+
+def reusable_artifacts(out, suite, entry):
+    result = result_name(suite, entry)
+    if result is None:
+        return False
+    try:
+        candidate = out / 'candidates' / f'{suite}.candidates.jsonl'
+        report = out / suite / result
+        return (bool(entry.get('results_sha256'))
+                and file_sha256(candidate) == entry['candidate_sha256']
+                and file_sha256(report) == entry['results_sha256'])
+    except OSError:
+        return False
+
+
+def publish_suite(out, suite, entry, *, expected=None, force=False, staging=None):
+    """Merge one suite while holding the same lock as other readers and writers."""
+    succeeded = is_scored(entry)
+    with score_lock(out):
+        suites = read_suites(out)
+        previous = suites.get(suite)
+        if is_scored(previous):
+            if not succeeded:
+                return False
+            if not force and any(previous.get(key) != value for key, value in expected.items()):
+                raise ScoreError(f'{suite}: another scorer published a conflicting score; use --force to replace it')
+        payload = {
+            'source': entry['source'],
+            'scored_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'suites': {**suites, suite: entry},
+        }
+        if staging is None:
+            write_scores_atomic(out / 'scores.json', payload)
+        else:
+            commit_suite_artifacts(out, suite, staging / 'candidates', staging / suite, payload)
+    return True
+
+
 def copy_suite_candidate(local_dir, target_dir, suite):
     """Copy one requested <suite>.candidates.jsonl atomically without touching other suites."""
     target_dir.mkdir(parents=True, exist_ok=True)
     src = Path(local_dir) / f'{suite}.candidates.jsonl'
     dst = target_dir / f'{suite}.candidates.jsonl'
-    tmp = target_dir / f'.{suite}.candidates.{time.time_ns()}.tmp'
+    tmp = target_dir / f'.{suite}.candidates.{uuid.uuid4().hex}.tmp'
     try:
         shutil.copyfile(src, tmp)
         os.replace(tmp, dst)
@@ -97,7 +181,7 @@ def copy_suite_candidate(local_dir, target_dir, suite):
 def write_scores_atomic(scores_path, payload):
     scores_path = Path(scores_path)
     scores_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = scores_path.with_name(f'.{scores_path.name}.{time.time_ns()}.tmp')
+    tmp = scores_path.with_name(f'.{scores_path.name}.{uuid.uuid4().hex}.tmp')
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         os.replace(tmp, scores_path)
@@ -115,7 +199,7 @@ def commit_suite_artifacts(out_dir, suite, staged_cand_dir, staged_suite_dir, sc
     suite_dst = out_dir / suite
     scores_dst = out_dir / 'scores.json'
 
-    stamp = time.time_ns()
+    stamp = uuid.uuid4().hex
     cand_backup = None
     suite_backup = None
     cand_created = False
@@ -205,7 +289,7 @@ def suite_expected_identity(suite, candidate_path, *, code_image, evalplus_image
 
 
 def plan_suite_actions(local_dir, requested_suites, existing_suites, *,
-                       code_image, evalplus_image, samples_per_task, force=False, root=None):
+                       out, code_image, evalplus_image, samples_per_task, force=False, root=None):
     """Pre-flight per-suite reuse and conflict check before any candidate copy or scoring."""
     base_root = ROOT if root is None else root
     local = Path(os.path.expanduser(local_dir))
@@ -232,7 +316,7 @@ def plan_suite_actions(local_dir, requested_suites, existing_suites, *,
             actions[suite] = ('skip_no_dataset', expected)
             continue
         prev = existing_suites.get(suite)
-        if isinstance(prev, dict) and prev.get('status') in ('scored', 'executed'):
+        if is_scored(prev):
             if force:
                 actions[suite] = ('score', expected)
                 continue
@@ -243,7 +327,7 @@ def plan_suite_actions(local_dir, requested_suites, existing_suites, *,
                 if k in prev and prev.get(k) != v
             ]
             if not missing_keys and not mismatched:
-                actions[suite] = ('reuse', expected)
+                actions[suite] = ('reuse' if reusable_artifacts(out, suite, prev) else 'score', expected)
             else:
                 reasons = []
                 if missing_keys:
@@ -313,6 +397,7 @@ def score_code_dev(candidates, out, image):
         'registry_sha256': report.get('registry_sha256'),
         'worker_sha256': report.get('worker_sha256'),
         'image_id': report.get('image_id'),
+        'results_file': 'code_dev/student.json',
         'note': 'internal dev with reviewed comparators; not official EvalPlus',
     }
 
@@ -417,19 +502,16 @@ def main(argv=None):
     for source in a.sources:
         group, model = naming(source)
         out = root / group / model
-        existing_scores = (
-            json.loads((out / 'scores.json').read_text(encoding='utf-8'))
-            if (out / 'scores.json').is_file() else {}
-        )
-        existing_suites = dict(existing_scores.get('suites', {}))
         try:
-            actions, conflicts = plan_suite_actions(
-                source, a.suites, existing_suites,
-                code_image=a.code_image,
-                evalplus_image=a.evalplus_image,
-                samples_per_task=a.samples_per_task,
-                force=a.force,
-            )
+            with score_lock(out):
+                actions, conflicts = plan_suite_actions(
+                    source, a.suites, read_suites(out),
+                    code_image=a.code_image,
+                    evalplus_image=a.evalplus_image,
+                    samples_per_task=a.samples_per_task,
+                    force=a.force,
+                    out=out,
+                )
         except ScoreError as error:
             say(f'FAILED: {error}')
             status = 1
@@ -446,110 +528,87 @@ def main(argv=None):
         if all(act == 'reuse' for act, _ in actions.values()):
             say(f'{source}: all requested suites already match verified scores in {out} (use --force to re-score)')
             continue
-        out.mkdir(parents=True, exist_ok=True)
-        scores = {
-            'source': str(source),
-            'scored_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-            'suites': existing_suites,
-        }
         local_dir = Path(os.path.expanduser(source))
         for suite in a.suites:
             action, expected = actions[suite]
-            prev_entry = existing_suites.get(suite)
-            has_valid_prev = isinstance(prev_entry, dict) and prev_entry.get('status') in ('scored', 'executed')
             if action == 'reuse':
                 say(f'{model}: {suite}: reused verified existing score')
                 continue
-            if action == 'missing':
-                if has_valid_prev:
-                    say(f'{model}: {suite}: candidates missing; preserving existing verified score and marking run incomplete')
+            if action != 'score':
+                entry = {'status': 'skipped', 'source': str(source)}
+                if action == 'missing':
+                    entry['status'] = 'no candidates'
+                elif action == 'skip_no_image':
+                    entry['reason'] = 'no EvalPlus image'
                 else:
-                    scores['suites'][suite] = {'status': 'no candidates', 'source': str(source)}
-                    write_scores_atomic(out / 'scores.json', scores)
+                    entry['reason'] = f'{OFFICIAL[suite][1]} missing; run python -m scripts.restore_official_benchmarks'
+                publish_suite(out, suite, entry)
+                say(f'{model}: {suite}: {entry.get("reason", entry["status"])}; run incomplete')
                 status = 1
-            elif action == 'skip_no_image':
-                if has_valid_prev:
-                    say(f'{model}: {suite}: no EvalPlus image; preserving existing verified score and marking run incomplete')
-                else:
-                    scores['suites'][suite] = {'status': 'skipped', 'reason': 'no EvalPlus image', 'source': str(source)}
-                    write_scores_atomic(out / 'scores.json', scores)
-                status = 1
-            elif action == 'skip_no_dataset':
-                _, official = OFFICIAL[suite]
-                if has_valid_prev:
-                    say(f'{model}: {suite}: {official} missing; preserving existing verified score and marking run incomplete')
-                else:
-                    scores['suites'][suite] = {
-                        'status': 'skipped',
-                        'reason': f'{official} missing; run python -m scripts.restore_official_benchmarks',
-                        'source': str(source),
+                continue
+            with tempfile.TemporaryDirectory(prefix=f'.staging-{suite}-', dir=out) as staging_root:
+                staging = Path(staging_root).resolve()
+                staged_candidates = copy_suite_candidate(local_dir, staging / 'candidates', suite)
+                staged_suite_dir = staging / suite
+                staged_cand_sha = file_sha256(staged_candidates)
+                if staged_cand_sha != expected['candidate_sha256']:
+                    entry = {
+                        'status': 'failed',
+                        'error': (
+                            f'Candidate file changed between preflight and staging for {suite}: '
+                            f'preflight={expected["candidate_sha256"]} vs staged={staged_cand_sha}'
+                        ),
+                        'candidate_sha256': staged_cand_sha,
                     }
-                    write_scores_atomic(out / 'scores.json', scores)
-                status = 1
-            else:
-                with tempfile.TemporaryDirectory(prefix=f'.staging-{suite}-', dir=out) as staging_root:
-                    staging = Path(staging_root).resolve()
-                    staged_candidates = copy_suite_candidate(local_dir, staging / 'candidates', suite)
-                    staged_suite_dir = staging / suite
-                    staged_cand_sha = file_sha256(staged_candidates)
-                    if staged_cand_sha != expected['candidate_sha256']:
-                        entry = {
-                            'status': 'failed',
-                            'error': (
-                                f'Candidate file changed between preflight and staging for {suite}: '
-                                f'preflight={expected["candidate_sha256"]} vs staged={staged_cand_sha}'
-                            ),
-                            'candidate_sha256': staged_cand_sha,
-                        }
+                else:
+                    if suite == 'code_dev':
+                        say(f'{model}: code_dev ...')
+                        entry = score_code_dev(staged_candidates, staged_suite_dir, a.code_image)
                     else:
-                        if suite == 'code_dev':
-                            say(f'{model}: code_dev ...')
-                            entry = score_code_dev(staged_candidates, staged_suite_dir, a.code_image)
-                        else:
-                            say(f'{model}: {suite} (n={a.samples_per_task}) ...')
-                            entry = score_evalplus(
-                                suite, staged_candidates, staged_suite_dir, a.evalplus_image,
-                                samples_per_task=a.samples_per_task,
-                            )
-                        # Verify measured identity fields never disagree with preflight expectations;
-                        # never overwrite mismatched actual measurements with preflight hashes.
-                        mismatches = [
-                            f'{k}: preflight={v!r} vs measured={entry[k]!r}'
-                            for k, v in expected.items()
-                            if k in entry and entry[k] is not None and entry[k] != v
-                        ]
-                        if mismatches:
-                            entry['status'] = 'failed'
-                            entry['error'] = (
-                                f'Input/protocol identity changed during scoring for {suite}: '
-                                + '; '.join(mismatches)
-                            )
-                        else:
-                            for k, v in expected.items():
-                                if entry.get(k) is None:
-                                    entry[k] = v
-                    entry['source'] = str(source)
-                    succeeded = entry.get('status') in ('scored', 'executed')
-                    if succeeded or not has_valid_prev:
-                        next_scores = {
-                            'source': str(source),
-                            'scored_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-                            'suites': {**scores['suites'], suite: entry},
-                        }
-                        commit_suite_artifacts(out, suite, staging / 'candidates', staged_suite_dir, next_scores)
-                        scores = next_scores
-                        say(f'{model}: wrote {out / "scores.json"}')
-                        if not succeeded:
-                            status = 1
-                    else:
-                        say(
-                            f'{model}: {suite}: re-scoring failed (status={entry.get("status")!r}); '
-                            'preserving existing verified score, candidates, and artifacts'
+                        say(f'{model}: {suite} (n={a.samples_per_task}) ...')
+                        entry = score_evalplus(
+                            suite, staged_candidates, staged_suite_dir, a.evalplus_image,
+                            samples_per_task=a.samples_per_task,
                         )
-                        status = 1
-            if suite in scores['suites']:
-                say(f'{model}: {suite}: {json.dumps(scores["suites"][suite], ensure_ascii=False)[:300]}')
-                if scores['suites'][suite].get('status') in ('failed', 'executed_without_results_file'):
+                    # Verify measured identity fields never disagree with preflight expectations;
+                    # never overwrite mismatched actual measurements with preflight hashes.
+                    mismatches = [
+                        f'{k}: preflight={v!r} vs measured={entry[k]!r}'
+                        for k, v in expected.items()
+                        if k in entry and entry[k] is not None and entry[k] != v
+                    ]
+                    if mismatches:
+                        entry['status'] = 'failed'
+                        entry['error'] = (
+                            f'Input/protocol identity changed during scoring for {suite}: '
+                            + '; '.join(mismatches)
+                        )
+                    else:
+                        for k, v in expected.items():
+                            if entry.get(k) is None:
+                                entry[k] = v
+                entry['source'] = str(source)
+                if is_scored(entry):
+                    name = result_name(suite, entry)
+                    if name is None or not (staged_suite_dir / name).is_file():
+                        entry.update(status='failed', error='Scorer did not produce the expected result file')
+                    else:
+                        entry['results_sha256'] = file_sha256(staged_suite_dir / name)
+                try:
+                    published = publish_suite(out, suite, entry, expected=expected, force=a.force, staging=staging)
+                except ScoreError as error:
+                    say(f'CONFLICT ({source}): {error}')
+                    status = 1
+                    continue
+                if published:
+                    say(f'{model}: wrote {out / "scores.json"}')
+                else:
+                    say(
+                        f'{model}: {suite}: re-scoring failed (status={entry.get("status")!r}); '
+                        'preserving existing verified score, candidates, and artifacts'
+                    )
+                say(f'{model}: {suite}: {json.dumps(entry, ensure_ascii=False)[:300]}')
+                if not is_scored(entry):
                     status = 1
     return status
 

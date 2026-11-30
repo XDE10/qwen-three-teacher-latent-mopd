@@ -153,6 +153,8 @@ def test_code_dev_reuse_invalidated_when_dataset_or_registry_changes(tmp_path, m
 
     def fake_code_dev(candidates, out, image):
         calls.append(True)
+        out.mkdir()
+        (out / 'student.json').write_text('{}', encoding='utf-8')
         return {'status': 'scored', 'tasks': 1, 'passed': 1, 'pass_rate': 1.0, 'image_id': image}
 
     monkeypatch.setattr(scorer, 'score_code_dev', fake_code_dev)
