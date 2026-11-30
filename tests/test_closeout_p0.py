@@ -58,6 +58,22 @@ def test_quickstart_rejects_python_upper_bound(monkeypatch):
         quickstart.main(['--mode', 'verify', '--use-current-python'])
 
 
+@pytest.mark.parametrize(('platform', 'device', 'tag', 'suffix'), [
+    ('win32', 'cpu', 'cpu', '+cpu'),
+    ('darwin', 'cpu', 'cpu', ''),
+    ('linux', 'cuda', 'cu128', '+cu128'),
+])
+def test_quickstart_pins_torch_wheel_variant(monkeypatch, platform, device, tag, suffix):
+    from scripts import quickstart
+
+    commands = []
+    monkeypatch.setattr(quickstart.sys, 'platform', platform)
+    monkeypatch.setattr(quickstart, 'run_cmd', commands.append)
+    quickstart.install_deps(Path('python'), device, 'cu128')
+    assert f'torch=={quickstart.TORCH_VERSION}{suffix}' in commands[1]
+    assert commands[1][-1] == f'https://download.pytorch.org/whl/{tag}'
+
+
 def test_quickstart_prepare_preflight_blocks_missing_data_deps_before_audit(monkeypatch):
     from scripts import quickstart
 
