@@ -2,6 +2,15 @@
 
 This guide covers end-to-end training with the pinned 1.5B student and Math/Code/Logic teachers on **one BF16-capable CUDA GPU**. The full 16K run was verified on a single 96 GB GPU. Note on smaller GPUs: lowering `--rollout-batch` only directly reduces generation-phase concurrency (all four 1.5B models, FP32 student master weights, AdamW states, and `PACK_TOKENS=24576` / 16-response logical worker training packing remain), while lowering `--max-new-tokens` changes the experimental token budget; exact lower-VRAM ceilings remain unverified.
 
+## Pinned Models
+
+All four models share the audited support of 151,665 contiguous token IDs.
+
+- Student: `deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B` at `ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562`.
+- Math teacher: `hbx/JustRL-DeepSeek-1.5B` at `0637e4096c789c67f9eecbe8355e0bdeddede1c2`.
+- Code teacher: `Fate-Zero/Archer2.0-Code-1.5B-Preview` at `db1e1ff9f3c36f7177f3896358ce26edeb62ce56`.
+- Logic teacher: `nvidia/Nemotron-Research-Reasoning-Qwen-1.5B` at `a8e647c7a46f04e84ce732d6fa3fa627ba343b8d`.
+
 ## 1. Set Up the CUDA Environment
 
 ```bash
@@ -77,3 +86,17 @@ To run in segments, add `--stop-at-step N`, then re-run the same command without
 - `metrics.jsonl`: One JSON line per completed AdamW step (step duration, truncation counts, gradient norm, peak VRAM).
 - `phase_metrics.jsonl`: Fine-grained per-phase timestamps (rollout microbatches, scoring, backward, optimizer, checkpointing).
 - Proceed to [latent_mopd_three_final_evaluation.md](latent_mopd_three_final_evaluation.md) to evaluate checkpoints.
+
+## 5. Run Student Inference
+
+New checkpoints bundle the student model and tokenizer in `checkpoint-N/student/`. Set `student_dir` to that directory.
+
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+student_dir = "runs/formal/latent_mopd_three_latent/checkpoint-62/student"
+tokenizer = AutoTokenizer.from_pretrained(student_dir)
+model = AutoModelForCausalLM.from_pretrained(student_dir, dtype="auto", device_map="auto")
+```
+
+For historical weight-only copies, use the tokenizer from the pinned base student revision above and pass `use_cache=True` when calling `model.generate`.

@@ -19,10 +19,12 @@ BENCHMARKS = {'aime24', 'aime25', 'minerva', 'mbpp', 'mbpp_plus', 'lcb_easy', 'b
 
 REQUIRED_FILES = (
     'LICENSE',
+    'NOTICE',
     'README.md',
-    'README_ZH.md',
     'AGENTS.md',
-    'CONTRIBUTING.md',
+    '.github/CONTRIBUTING.md',
+    '.github/CODE_OF_CONDUCT.md',
+    '.github/SECURITY.md',
     'pyproject.toml',
     'Makefile',
     'requirements/cpu.txt',
@@ -49,7 +51,10 @@ FORBIDDEN_HARDCODED_PATTERNS = (
 )
 
 SCAN_DIRS = ('src', 'scripts', 'docs', 'requirements', 'configs', 'tools')
-SCAN_ROOT_FILES = ('README.md', 'README_ZH.md', 'AGENTS.md', 'CONTRIBUTING.md', 'Makefile', 'pyproject.toml')
+SCAN_ROOT_FILES = (
+    'README.md', 'AGENTS.md', 'Makefile', 'pyproject.toml',
+    '.github/CONTRIBUTING.md', '.github/CODE_OF_CONDUCT.md', '.github/SECURITY.md',
+)
 
 
 def digest(path):
