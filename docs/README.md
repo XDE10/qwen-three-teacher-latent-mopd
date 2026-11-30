@@ -2,12 +2,14 @@
 
 Read this repository in execution order:
 
-1. [README.md](../README.md) ([简体中文](../README_ZH.md)) — Overview, one-command CPU quickstart, GPU reproduction pipeline, and Step 70 results.
+1. [English](../README.md#english) and [简体中文](../README.md#简体中文) describe the CPU demo and GPU workflow.
 2. [AGENTS.md](../AGENTS.md) — Standardized guide for external AI agents (install, download, run, evaluate, deploy).
 3. [EXPERIMENT_REPORT.md](EXPERIMENT_REPORT.md) — Full mathematical formulation, three-stage evolution, all benchmark numbers, and engineering lessons.
 4. [latent_mopd_three.md](latent_mopd_three.md) — Step-by-step CUDA setup, pinned dataset build, smoke test, and 62-step formal training.
 5. [latent_mopd_three_continuation.md](latent_mopd_three_continuation.md) — Sealed checkpoint anatomy, same-identity resume, and derived budget continuation (`62 -> 80`).
-6. [latent_mopd_three_final_evaluation.md](latent_mopd_three_final_evaluation.md) — Three-domain dev evaluation, Docker code sandboxing, and nine-benchmark final scoring protocol.
+6. [latent_mopd_three_final_evaluation.md](latent_mopd_three_final_evaluation.md) — Three-domain dev evaluation, Docker code sandboxing, and the historical nine-benchmark protocol.
+7. [scripts/README.md](../scripts/README.md) — Command entry points and Docker workers.
+8. [data/README.md](../data/README.md) — Data layout and benchmark provenance.
 
 ## End-to-End Execution Walkthrough
 

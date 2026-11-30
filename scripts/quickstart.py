@@ -153,12 +153,13 @@ def ensure_venv(venv_dir: Path) -> Path:
 def install_deps(python_exe: Path, device: str, cuda_tag: str, skip_torch: bool = False) -> None:
     run_cmd([str(python_exe), "-m", "pip", "install", "--upgrade", "pip"])
     if not skip_torch:
-        index_url = (
-            f"https://download.pytorch.org/whl/{cuda_tag}"
-            if device == "cuda"
-            else "https://download.pytorch.org/whl/cpu"
-        )
-        run_cmd([str(python_exe), "-m", "pip", "install", f"torch=={TORCH_VERSION}", "--index-url", index_url])
+        wheel_tag = cuda_tag if device == "cuda" else "cpu"
+        version = TORCH_VERSION
+        # A bare version also matches an existing wheel with a different local tag.
+        if device == "cuda" or sys.platform != "darwin":
+            version += f"+{wheel_tag}"
+        index_url = f"https://download.pytorch.org/whl/{wheel_tag}"
+        run_cmd([str(python_exe), "-m", "pip", "install", f"torch=={version}", "--index-url", index_url])
     req = ROOT / "requirements" / ("cuda.txt" if device == "cuda" else "cpu.txt")
     run_cmd([str(python_exe), "-m", "pip", "install", "-r", str(req)])
     run_cmd([str(python_exe), "-m", "pip", "install", "--no-deps", "-e", "."])

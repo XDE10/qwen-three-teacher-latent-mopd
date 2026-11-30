@@ -9,7 +9,7 @@ This document is designed for **external AI coding agents** (e.g., Codex, Claude
 - **Goal**: Single-GPU three-teacher on-policy distillation (`math` + `code` + `logic`) into `deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B` using Top-16 candidate advantages and last-3 hidden-state alignment (reproducing arXiv:2610.02381 Table 1).
 - **Deployment footprint**: Training loads 1 trainable 1.5B student + 3 frozen 1.5B teachers; **deployment / inference loads only the single 1.5B student checkpoint** (`checkpoint-N/student/`).
 - **License**: Apache-2.0 (`LICENSE`).
-- **Docs**: [README.md](README.md) (English) | [README_ZH.md](README_ZH.md) (Chinese) | [docs/EXPERIMENT_REPORT.md](docs/EXPERIMENT_REPORT.md).
+- **Docs**: [English](README.md#english) | [简体中文](README.md#简体中文) | [Experiment report](docs/EXPERIMENT_REPORT.md).
 
 ---
 
