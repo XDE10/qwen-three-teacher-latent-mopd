@@ -346,7 +346,7 @@ def save_checkpoint(output, student, optimizer, identity, step, keep, *, tokeniz
             student.config.use_cache = prev_config_use_cache
             if has_gen_use_cache:
                 gen_cfg.use_cache = prev_gen_use_cache
-        torch.save({'optimizer': optimizer.state_dict(), 'step': step, **opd.rng_state()}, tmp / 'engine.pt')
+        torch.save(opd.engine_state({'optimizer': optimizer.state_dict(), 'step': step}), tmp / 'engine.pt')
         write(tmp / 'run_identity.json', identity)
         files = {p.relative_to(tmp).as_posix(): file_digest(p) for p in tmp.rglob('*') if p.is_file()}
         write(tmp / 'checkpoint_manifest.json', files)
@@ -403,12 +403,11 @@ def verify_checkpoint_files(path, *, verify_optimizer=True):
 def restore_checkpoint(path, identity):
     verify_checkpoint_files(path)
     check_identity(read(path / 'run_identity.json'), identity)
-    saved = torch.load(path / 'engine.pt', map_location='cpu', weights_only=False, mmap=True)
+    saved = opd.load_engine_state(path / 'engine.pt', required=('optimizer', 'step'), mmap=True)
+    if not isinstance(saved['optimizer'], dict) or type(saved['step']) is not int:
+        raise ValueError('Invalid checkpoint engine state structure')
     if saved['step'] != int(path.name.removeprefix('checkpoint-')):
         raise ValueError('Checkpoint step differs from directory')
-    for key in ('optimizer', 'python_rng', 'numpy_rng', 'torch_rng', 'cuda_rng'):
-        if key not in saved:
-            raise ValueError(f'Checkpoint is missing {key}')
     return saved
 
 

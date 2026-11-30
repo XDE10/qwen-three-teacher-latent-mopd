@@ -1,11 +1,25 @@
 import json
 import math
+import pickle
+from pathlib import Path
 
 import pytest
 import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from src.training.opd_v3 import right_pad
+
+
+def _touch_checkpoint_sentinel(path):
+    Path(path).touch()
+
+
+class _CheckpointReducer:
+    def __init__(self, path):
+        self.path = str(path)
+
+    def __reduce__(self):
+        return _touch_checkpoint_sentinel, (self.path,)
 
 
 def tiny_qwen(vocab=40, tied=True, seed=0, dtype=torch.float64):
@@ -271,3 +285,28 @@ def test_latent_mopd_three_dev_rejects_corrupt_shard_before_generation(tmp_path,
     with pytest.raises(ValueError, match='digest mismatch: student/'):
         evaluation.main()
     assert len(calls) == 1 and not (tmp_path / 'blocked_eval').exists()
+
+
+def test_checkpoint_rejects_self_authenticated_pickle_reducer(tmp_path):
+    import hashlib
+
+    from src.training.latent_mopd_three import restore_checkpoint, save_checkpoint
+    from src.training.runtime_v3 import VERSION
+
+    model = tiny_qwen(dtype=torch.float32)
+    optimizer = torch.optim.AdamW(model.parameters())
+    identity = {'schema': VERSION, 'hard': {'variant': 'latent'}, 'soft': {}}
+    save_checkpoint(tmp_path, model, optimizer, identity, 1, keep=1)
+    checkpoint = tmp_path / 'checkpoint-1'
+    engine = checkpoint / 'engine.pt'
+    sentinel = tmp_path / 'pickle-reducer-executed'
+    torch.save({'payload': _CheckpointReducer(sentinel)}, engine)
+
+    manifest_path = checkpoint / 'checkpoint_manifest.json'
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    manifest['engine.pt'] = hashlib.sha256(engine.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    with pytest.raises(pickle.UnpicklingError):
+        restore_checkpoint(checkpoint, identity)
+    assert not sentinel.exists()
