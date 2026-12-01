@@ -30,15 +30,10 @@ MAGIC = '<<<__EVALPLUS_MAGIC_SPLITTER__>>>'
 SUITES = {
     'math_dev': ('math', 'release:project2_math_dev.jsonl'),
     'math500': ('math', 'data/math/math500_test.jsonl'),
-    'gsm8k_test': ('math', 'data/math/gsm8k_test.jsonl'),
     'code_dev': ('code', 'release:project2_code_dev.jsonl'),
     'humanevalplus': ('evalplus', 'data/code_benchmarks/official/HumanEvalPlus-v0.1.10.jsonl'),
     'mbppplus': ('evalplus', 'data/code_benchmarks/official/MbppPlus-v0.2.0.jsonl'),
-    # Training prompts: used to generate teacher outputs for SeqKD / warm start (not an evaluation).
-    'train_math': ('math', 'release:project2_math_train.jsonl'),
-    'train_code': ('code', 'release:project2_code_train.jsonl'),
 }
-ANSWER_SIDECAR = 'project2_math_train_answers.jsonl'
 DEFAULT_MAX_NEW = {'math': 2048, 'code': 1536, 'evalplus': 1536}
 
 
@@ -53,10 +48,6 @@ def suite_rows(name, release_manifest):
     ids = [r.get('sample_id', r.get('task_id')) for r in rows]
     if len(set(ids)) != len(ids):
         raise ValueError('Duplicate evaluation IDs in ' + name)
-    sidecar = path.parent / ANSWER_SIDECAR
-    if name == 'train_math' and sidecar.exists():
-        answers = {r['sample_id']: r['reference_answer'] for r in read_jsonl(sidecar)}
-        rows = [{**r, 'reference_answer': answers[r['sample_id']]} for r in rows]
     return kind, path, rows
 
 

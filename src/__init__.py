@@ -1,1 +1,1 @@
-"""CPU reference infrastructure for the three post-training projects."""
+"""Qwen Three-Teacher Latent-MOPD."""

@@ -710,3 +710,23 @@ def test_verify_scores_record_passes_repo_scores_and_rejects_tampering():
     bad_bool['dev']['small_per_checkpoint']['70']['truncated']['math_dev'] = True
     with pytest.raises(ValueError, match='must be an integer'):
         verify_scores_record(bad_bool)
+
+
+def test_pyproject_package_discovery_covers_all_cli_modules():
+    import setuptools
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((repo_root / 'pyproject.toml').read_text(encoding='utf-8'))
+    find_cfg = pyproject['tool']['setuptools']['packages']['find']
+    discovered = set(setuptools.find_packages(
+        where=str(repo_root),
+        include=find_cfg['include'],
+        exclude=find_cfg.get('exclude', ()),
+    ))
+    assert {'src', 'src.data', 'src.evaluation', 'src.losses', 'src.teachers', 'src.training', 'scripts', 'tools'} <= discovered
+    assert 'scripts.docker' not in discovered
+    for entry in pyproject['project']['scripts'].values():
+        module_name, _ = entry.split(':', 1)
+        top_pkg = module_name.split('.')[0]
+        assert top_pkg in discovered and module_name.rsplit('.', 1)[0] in discovered

@@ -2,11 +2,16 @@
 
 # Qwen 三教师 Latent-MOPD
 
-[简体中文](#简体中文) · [English](#english)
+**简体中文** · [English](#english)
 
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 单卡复现 [Latent-MOPD 论文表 1](https://arxiv.org/html/2610.02381v1#S4.T1) 的同族后三层方案。学生在线生成回答，每批数据路由到数学、代码或逻辑领域的一位冻结教师。教师对同一串 token 打分，训练联合使用 Top-16 候选优势与最后三层隐状态对齐。推理只加载一个 1.5B 学生。
+
+## 结果
+
+- **开发集选型。** 从 62 步派生续训至 80 步后，Step 70 在 256 道固定数学开发集上达到 **87.50%（224/256）**，高于 Step 60 的 **82.42%（211/256）**（精确双侧 McNemar $p=0.0410$，截断由 34 题降至 20 题）；代码与逻辑 128 题配对区间均跨零。
+- **历史 Step 70 记录。** 原始评测在 **AIME24（30×16）达到 50.42%**、**AIME25（30×16）达到 36.88%**、**BBH（1080×1）达到 68.15%**；代码基准对推理输出与接口提示敏感（MBPP 378×2 原始提示为 16.40%，调整推理提示与完整函数提取后在 EvalPlus 0.3.1 沙箱为 **70.90%**）。论文分数仅作外部参考，现有本地结果不单独归因于隐状态对齐。完整表格、采样参数与限制见[评测成绩](docs/RESULTS.md)。
 
 ## 下载后运行 CPU 示例
 
@@ -31,27 +36,33 @@ python scripts/quickstart.py --mode prepare
 python scripts/quickstart.py --mode smoke
 ```
 
-正式 62 步训练使用 `python scripts/quickstart.py --mode train`。直接执行 `python -m …` 前，先激活虚拟环境或显式使用它的 Python。
+正式 62 步训练使用 `python scripts/quickstart.py --mode train`。直接执行 `python -m …` 或安装后的 `latent-mopd-*` 命令前，先激活虚拟环境或显式使用它的 Python。
 
 - [训练、固定模型版本与学生推理](docs/latent_mopd_three.md)
 - [断点恢复与派生续训](docs/latent_mopd_three_continuation.md)
 - [开发集评测与 Docker 沙箱评分](docs/latent_mopd_three_final_evaluation.md)
-
-## 实验报告
-
-[实验报告](docs/EXPERIMENT_REPORT.md)记录训练方案、模型评测协议和结论的适用范围。
+- [完整评测成绩与适用范围](docs/RESULTS.md)
 
 ## 贡献与许可
 
-参见[目录和执行入口](docs/README.md)、[贡献指南](.github/CONTRIBUTING.md)、[行为准则](.github/CODE_OF_CONDUCT.md)和[安全政策](.github/SECURITY.md)。使用本实现时请引用[原论文](https://arxiv.org/abs/2610.02381)及本仓库。项目代码采用 [MIT](LICENSE) 许可。
+参见[目录和执行入口](docs/README.md)、[贡献指南](.github/CONTRIBUTING.md)、[行为准则](.github/CODE_OF_CONDUCT.md)和[安全政策](.github/SECURITY.md)。本项目独立实现并致谢[原论文](https://arxiv.org/abs/2610.02381)，使用时请同时引用原论文与本仓库。项目代码采用 [MIT 许可证](LICENSE)；随仓评估夹具及按需下载的模型权重与公开数据集继续遵守各自上游许可证与使用条款。
+
+---
 
 <a name="english"></a>
 
 # Qwen Three-Teacher Latent-MOPD
 
-[简体中文](#简体中文) · [English](#english)
+[简体中文](#简体中文) · **English**
+
+[![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 A single-GPU implementation of the same-family last-three-layer recipe from [Latent-MOPD Table 1](https://arxiv.org/html/2610.02381v1#S4.T1). The student generates responses online. Each batch is routed to one frozen math, code, or logic teacher, which scores the same token sequence. Training combines Top-16 token advantages and last-three-layer hidden-state alignment. Inference loads only the 1.5B student.
+
+## Results
+
+- **Dev checkpoint selection.** After extending the 62-step run to 80 steps, Step 70 reached **87.50% (224/256)** on `math_dev` vs. **82.42% (211/256)** at Step 60 (exact two-sided McNemar $p=0.0410$, truncations reduced from 34 to 20); paired 128-item `code_dev` and `logic_dev` intervals spanned zero.
+- **Historical Step 70 scores.** Original runs scored **50.42% on AIME24 (30×16)**, **36.88% on AIME25 (30×16)**, and **68.15% on BBH (1080×1)**; code suites were sensitive to reasoning output formatting and interface prompts (MBPP 378×2 rose from 16.40% under the original prompt to **70.90%** in the EvalPlus 0.3.1 sandbox with a reasoning-aware prompt and complete function extraction). Paper figures are external references, and local results do not isolate hidden-state supervision alone. See [Results](docs/RESULTS.md) for the full tables, sampling parameters, and scope limits.
 
 ## Run the CPU demo
 
@@ -76,16 +87,13 @@ python scripts/quickstart.py --mode prepare
 python scripts/quickstart.py --mode smoke
 ```
 
-Use `python scripts/quickstart.py --mode train` for the 62-step recipe. Before running direct `python -m …` commands, activate the virtual environment or invoke its interpreter explicitly.
+Use `python scripts/quickstart.py --mode train` for the 62-step recipe. Before running direct `python -m …` or installed `latent-mopd-*` commands, activate the virtual environment or invoke its interpreter explicitly.
 
 - [Training, pinned models, and student inference](docs/latent_mopd_three.md)
 - [Checkpoint recovery and derived continuation](docs/latent_mopd_three_continuation.md)
 - [Dev evaluation and Docker-only code scoring](docs/latent_mopd_three_final_evaluation.md)
+- [Full results and scope](docs/RESULTS.md)
 
-## Experiment report
+## Contribute and license
 
-The [experiment report](docs/EXPERIMENT_REPORT.md) describes the training recipe, model evaluation protocols, and scope of the conclusions.
-
-## Contribute
-
-See the [repository guide](docs/README.md), [contributing guide](.github/CONTRIBUTING.md), [code of conduct](.github/CODE_OF_CONDUCT.md), and [security policy](.github/SECURITY.md). Cite the [original paper](https://arxiv.org/abs/2610.02381) and this repository when using the implementation. The repository code is under [MIT](LICENSE).
+See the [repository guide](docs/README.md), [contributing guide](.github/CONTRIBUTING.md), [code of conduct](.github/CODE_OF_CONDUCT.md), and [security policy](.github/SECURITY.md). This independent implementation credits the [original paper](https://arxiv.org/abs/2610.02381); please cite both the paper and this repository when using it. Repository code is under the [MIT License](LICENSE); bundled evaluation fixtures and externally downloaded model weights and public datasets remain under their respective upstream licenses and terms.

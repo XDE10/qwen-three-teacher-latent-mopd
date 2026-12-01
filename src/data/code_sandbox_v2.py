@@ -17,7 +17,7 @@ def docker_binary():
 
 
 def environment(worker=None, image=None, record_path=None):
-    worker = Path(worker or ROOT / 'scripts/code_sandbox_worker.py').resolve()
+    worker = Path(worker or ROOT / 'scripts/code_eval_worker_v3.py').resolve()
     image = image or DEFAULT_IMAGE
     if not image.startswith('sha256:'):
         raise ValueError('Pin Docker image by digest/ID')
