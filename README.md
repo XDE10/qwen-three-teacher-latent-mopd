@@ -4,7 +4,6 @@
 
 [简体中文](#简体中文) · [English](#english)
 
-[![CI](https://github.com/XDE10/qwen-three-teacher-latent-mopd/actions/workflows/ci.yml/badge.svg)](https://github.com/XDE10/qwen-three-teacher-latent-mopd/actions/workflows/ci.yml)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 单卡复现 [Latent-MOPD 论文表 1](https://arxiv.org/html/2610.02381v1#S4.T1) 的同族后三层方案。学生在线生成回答，每批数据路由到数学、代码或逻辑领域的一位冻结教师。教师对同一串 token 打分，训练联合使用 Top-16 候选优势与最后三层隐状态对齐。推理只加载一个 1.5B 学生。
@@ -19,7 +18,7 @@ cd qwen-three-teacher-latent-mopd
 python scripts/quickstart.py --mode demo
 ```
 
-下载 ZIP 的用户解压后，在解压目录执行最后一条命令。启动器会按需创建 `.venv`，检查仓库完整性，并在微型 Qwen2 上执行一次真实反向传播和 AdamW 更新。看到 `1 passed` 和 Quickstart 成功提示即完成。这一步无需下载模型权重或使用 GPU。
+下载 ZIP 后，在解压目录执行最后一条命令。启动器会按需创建 `.venv`，并在微型 Qwen2 上执行一次反向传播和 AdamW 更新。这一步无需下载模型权重或使用 GPU。
 
 ## 单卡 GPU 训练
 
@@ -38,9 +37,9 @@ python scripts/quickstart.py --mode smoke
 - [断点恢复与派生续训](docs/latent_mopd_three_continuation.md)
 - [开发集评测与 Docker 沙箱评分](docs/latent_mopd_three_final_evaluation.md)
 
-## 结果与适用范围
+## 实验报告
 
-历史 Step 70 的 AIME24 原始分为 **50.42%**，AIME25 为 **36.88%**。报告分别列出原始分和改提示后的重测分。论文分数作为外部参考，现有本地结果无法单独归因于隐状态对齐。仓库提供开发集评测和 Docker 候选评分，历史九项基准的完整生成流程留在外部归档。[历史分数](reports/latent_mopd_three_closeout_20261121/README.md) · [实验报告](docs/EXPERIMENT_REPORT.md)
+[实验报告](docs/EXPERIMENT_REPORT.md)记录训练方案、模型评测协议和结论的适用范围。
 
 ## 贡献与许可
 
@@ -64,7 +63,7 @@ cd qwen-three-teacher-latent-mopd
 python scripts/quickstart.py --mode demo
 ```
 
-For a downloaded ZIP, unpack it and run the last command from the extracted root. The launcher creates `.venv` when needed and runs repository checks plus one real backward pass and AdamW update on a tiny Qwen2 model. Success ends with `1 passed` and a Quickstart success message. No model downloads or GPU are required for this demo.
+For a downloaded ZIP, unpack it and run the last command from the extracted root. The launcher creates `.venv` when needed and runs one backward pass and AdamW update on a tiny Qwen2 model. No model downloads or GPU are required for this demo.
 
 ## Train on a GPU
 
@@ -83,9 +82,9 @@ Use `python scripts/quickstart.py --mode train` for the 62-step recipe. Before r
 - [Checkpoint recovery and derived continuation](docs/latent_mopd_three_continuation.md)
 - [Dev evaluation and Docker-only code scoring](docs/latent_mopd_three_final_evaluation.md)
 
-## Results and scope
+## Experiment report
 
-Historical Step 70 scored **50.42% on AIME24** and **36.88% on AIME25**. The historical report keeps original scores and prompt-adjusted retests separate. Paper scores are external references, and the local comparison does not isolate the effect of hidden-state supervision. The repository includes dev evaluation and Docker candidate scoring. The external nine-benchmark generation harness remains outside this repository. [Historical scores](reports/latent_mopd_three_closeout_20261121/README.md) · [Experiment report](docs/EXPERIMENT_REPORT.md)
+The [experiment report](docs/EXPERIMENT_REPORT.md) describes the training recipe, model evaluation protocols, and scope of the conclusions.
 
 ## Contribute
 
