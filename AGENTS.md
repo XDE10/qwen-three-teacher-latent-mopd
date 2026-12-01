@@ -31,7 +31,7 @@ This document is designed for **external AI coding agents** (e.g., Codex, Claude
 
 ## 3. Environment Prerequisites & Pre-Flight Checks
 
-- **Python**: `3.11` – `3.13` (3.11 and 3.12 verified in CI; `reasoning-gym==0.1.19` requires `>=3.11`).
+- **Python**: `3.11` – `3.13` (`reasoning-gym==0.1.19` requires `>=3.11`).
 - **OS**: Linux / WSL2 / macOS / Windows for CPU verification; Linux or WSL2 with NVIDIA CUDA GPU (BF16) for training; Docker required for code scoring.
 - **Network**: Required once for `pip` packages, Hugging Face pinned models/datasets, and GitHub benchmark releases.
 

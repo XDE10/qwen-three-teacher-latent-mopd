@@ -19,7 +19,6 @@ BENCHMARKS = {'aime24', 'aime25', 'minerva', 'mbpp', 'mbpp_plus', 'lcb_easy', 'b
 
 REQUIRED_FILES = (
     'LICENSE',
-    'NOTICE',
     'README.md',
     'AGENTS.md',
     '.github/CONTRIBUTING.md',
