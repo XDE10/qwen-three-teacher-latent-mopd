@@ -4,7 +4,7 @@
 
 [简体中文](#简体中文) · [English](#english)
 
-[![Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 单卡复现 [Latent-MOPD 论文表 1](https://arxiv.org/html/2610.02381v1#S4.T1) 的同族后三层方案。学生在线生成回答，每批数据路由到数学、代码或逻辑领域的一位冻结教师。教师对同一串 token 打分，训练联合使用 Top-16 候选优势与最后三层隐状态对齐。推理只加载一个 1.5B 学生。
 
@@ -43,7 +43,7 @@ python scripts/quickstart.py --mode smoke
 
 ## 贡献与许可
 
-参见[目录和执行入口](docs/README.md)、[贡献指南](.github/CONTRIBUTING.md)、[行为准则](.github/CODE_OF_CONDUCT.md)和[安全政策](.github/SECURITY.md)。使用本实现时请引用[原论文](https://arxiv.org/abs/2610.02381)及本仓库。项目代码采用 [Apache 2.0](LICENSE) 许可。
+参见[目录和执行入口](docs/README.md)、[贡献指南](.github/CONTRIBUTING.md)、[行为准则](.github/CODE_OF_CONDUCT.md)和[安全政策](.github/SECURITY.md)。使用本实现时请引用[原论文](https://arxiv.org/abs/2610.02381)及本仓库。项目代码采用 [MIT](LICENSE) 许可。
 
 <a name="english"></a>
 
@@ -88,4 +88,4 @@ The [experiment report](docs/EXPERIMENT_REPORT.md) describes the training recipe
 
 ## Contribute
 
-See the [repository guide](docs/README.md), [contributing guide](.github/CONTRIBUTING.md), [code of conduct](.github/CODE_OF_CONDUCT.md), and [security policy](.github/SECURITY.md). Cite the [original paper](https://arxiv.org/abs/2610.02381) and this repository when using the implementation. The repository code is under [Apache 2.0](LICENSE).
+See the [repository guide](docs/README.md), [contributing guide](.github/CONTRIBUTING.md), [code of conduct](.github/CODE_OF_CONDUCT.md), and [security policy](.github/SECURITY.md). Cite the [original paper](https://arxiv.org/abs/2610.02381) and this repository when using the implementation. The repository code is under [MIT](LICENSE).
