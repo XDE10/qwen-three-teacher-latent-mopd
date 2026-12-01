@@ -61,6 +61,7 @@ latent-mopd-continue = "scripts.continue_latent_mopd_three:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["src*", "scripts*", "tools*"]
+exclude = ["scripts.docker*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

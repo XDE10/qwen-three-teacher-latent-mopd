@@ -25,7 +25,17 @@ from pathlib import Path
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
+def _discover_repo_root() -> Path:
+    module_root = Path(__file__).resolve().parents[1]
+    if (module_root / "pyproject.toml").is_file():
+        return module_root
+    cwd = Path.cwd().resolve()
+    if (cwd / "pyproject.toml").is_file():
+        return cwd
+    return module_root
+
+
+ROOT = _discover_repo_root()
 DEFAULT_VENV = ROOT / ".venv"
 DEFAULT_MANIFEST = ROOT / "runs" / "latent_mopd_three" / "release" / "manifest.json"
 TORCH_VERSION = "2.8.0"

@@ -13,7 +13,14 @@ from src.teachers.opd_contract import load_contract
 from src.training.latent_mopd_three import STUDENT, SUPPORT, render_prefix, tokenizer_audit, verify_checkpoint_files
 from src.training.runtime_v2 import read, sha, write
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 RELEASE = 'data/project2_release_v5_20261108/release/manifest.json'
+PROMPT_CONTRACT = 'configs/project2_prompt_contract.json'
+
+
+def _repo_file(relative):
+    local = Path(relative)
+    return local if local.is_file() else (REPO_ROOT / relative)
 
 
 def final_response(text):
@@ -49,8 +56,9 @@ def load_dev(manifest):
     logic_path = manifest.parent / logic_name
     if sha(logic_path) != doc['files'][logic_name]['sha256']:
         raise ValueError('Logic dev digest differs from release')
-    legacy = read(RELEASE)
-    suites = {name: suite_rows(name, RELEASE) for name in ('math_dev', 'code_dev')}
+    release_manifest = _repo_file(RELEASE)
+    legacy = read(release_manifest)
+    suites = {name: suite_rows(name, release_manifest) for name in ('math_dev', 'code_dev')}
     for _, path, _ in suites.values():
         if path.name not in legacy.get('approved_evaluation_files', []):
             raise ValueError(path.name + ' is outside evaluation approval scope')
@@ -77,7 +85,7 @@ def main():
     if args.output_dir.exists():
         raise FileExistsError(args.output_dir)
     tokenizer, _, _ = tokenizer_audit(args.assets)
-    contract = load_contract()
+    contract = load_contract(_repo_file(PROMPT_CONTRACT))
     contract_sha = hashlib.sha256(
         json.dumps(contract, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     ).hexdigest()

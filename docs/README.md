@@ -2,9 +2,9 @@
 
 Read this repository in execution order:
 
-1. [English](../README.md#english) and [简体中文](../README.md#简体中文) describe the CPU demo and GPU workflow.
+1. [简体中文](../README.md#简体中文) and [English](../README.md#english) describe the CPU demo, key results, and GPU workflow.
 2. [AGENTS.md](../AGENTS.md) — Standardized guide for external AI agents (install, download, run, evaluate, deploy).
-3. [EXPERIMENT_REPORT.md](EXPERIMENT_REPORT.md) — Full mathematical formulation, three-stage evolution, all benchmark numbers, and engineering lessons.
+3. [RESULTS.md](RESULTS.md) — Paired dev checkpoint selection, historical Step 70 nine-benchmark scores, and evaluation scope limits.
 4. [latent_mopd_three.md](latent_mopd_three.md) — Step-by-step CUDA setup, pinned dataset build, smoke test, and 62-step formal training.
 5. [latent_mopd_three_continuation.md](latent_mopd_three_continuation.md) — Sealed checkpoint anatomy, same-identity resume, and derived budget continuation (`62 -> 80`).
 6. [latent_mopd_three_final_evaluation.md](latent_mopd_three_final_evaluation.md) — Three-domain dev evaluation, Docker code sandboxing, and the historical nine-benchmark protocol.

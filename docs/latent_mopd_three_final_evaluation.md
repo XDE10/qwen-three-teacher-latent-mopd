@@ -51,7 +51,7 @@ python -m scripts.score_code_local_v3 <CANDIDATE_DIR> \
 
 ## 3. Historical Nine-Benchmark Step 70 Protocol & Audit Boundary
 
-The historical Step 70 closeout scores in [reports/latent_mopd_three_closeout_20261121/README.md](../reports/latent_mopd_three_closeout_20261121/README.md) and [scores.json](../reports/latent_mopd_three_closeout_20261121/scores.json) were collected under the following benchmark specifications:
+The historical Step 70 closeout scores in [RESULTS.md](RESULTS.md), [reports/latent_mopd_three_closeout_20261121/README.md](../reports/latent_mopd_three_closeout_20261121/README.md), and [scores.json](../reports/latent_mopd_three_closeout_20261121/scores.json) were collected under the following benchmark specifications:
 
 - **Math**: `AIME24` ($30\times16$, $T=0.7$), `AIME25` ($30\times16$, $T=0.6$), `Minerva` ($272\times4$, $T=0.7$); `max_tokens=31744`; `Math-Verify` primary grading.
 - **Code**: `MBPP` / `MBPP+` ($378\times2$, $T=0.7$, `max_tokens=16384`) in EvalPlus 0.3.1 Docker; `LiveCodeBench-e` (165 generated $\times 4 = 660$, 67 date-filtered scored $\times 4 = 268$, $T=0.6$, `max_tokens=16384`).

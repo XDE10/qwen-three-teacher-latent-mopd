@@ -7,7 +7,8 @@ import re
 from pathlib import Path
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
+_MODULE_ROOT = Path(__file__).resolve().parents[1]
+ROOT = _MODULE_ROOT if (_MODULE_ROOT / 'pyproject.toml').is_file() else Path.cwd().resolve()
 sys.path.insert(0, str(ROOT))
 
 from src.evaluation.benchmark_inputs import MATH500_SHA
@@ -21,6 +22,7 @@ REQUIRED_FILES = (
     'LICENSE',
     'README.md',
     'AGENTS.md',
+    'docs/RESULTS.md',
     '.github/CONTRIBUTING.md',
     '.github/CODE_OF_CONDUCT.md',
     '.github/SECURITY.md',
