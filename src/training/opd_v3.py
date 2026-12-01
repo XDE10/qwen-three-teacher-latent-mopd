@@ -22,6 +22,7 @@ memory, throughput and capability gains are NOT verified by those tests.
 """
 import argparse
 import json
+import pickle
 import math
 import os
 import random
@@ -194,16 +195,14 @@ def grading_summary(verdicts):
 
 
 def latest_valid_checkpoint(out, identity):
-    """Newest checkpoint in ``out`` whose files and run identity verify; others are reported and skipped."""
-    from src.training.runtime_v3 import validate_checkpoint
+    """Return the newest resumable checkpoint and its validated engine state."""
     found = [p for p in Path(out).glob('checkpoint-*') if p.is_dir() and p.name.split('-')[-1].isdigit()]
     for path in sorted(found, key=lambda p: int(p.name.split('-')[-1]), reverse=True):
         try:
-            validate_checkpoint(path, identity)
-            return path
-        except (ValueError, OSError, KeyError) as error:
+            return path, restore_checkpoint(path, identity, require_cuda=True)
+        except (ValueError, OSError, KeyError, TypeError, RuntimeError, EOFError, pickle.UnpicklingError) as error:
             print(f'[opd-v3] skipping {path.name}: {error}', flush=True)
-    return None
+    return None, None
 
 
 def load_pools(c):
@@ -495,12 +494,11 @@ def lr_lambda(c):
     return factor
 
 
-def rng_state():
-    import numpy as np
+def pack_rng_state(python_state, numpy_state, torch_state, cuda_state):
     import torch
 
-    python_version, python_values, python_gauss = random.getstate()
-    numpy_algorithm, numpy_keys, numpy_position, numpy_has_gauss, numpy_cached_gaussian = np.random.get_state()
+    python_version, python_values, python_gauss = python_state
+    numpy_algorithm, numpy_keys, numpy_position, numpy_has_gauss, numpy_cached_gaussian = numpy_state
     return {
         'python_rng': {
             'version': int(python_version),
@@ -514,9 +512,17 @@ def rng_state():
             'has_gauss': int(numpy_has_gauss),
             'cached_gaussian': float(numpy_cached_gaussian),
         },
-        'torch_rng': torch.get_rng_state(),
-        'cuda_rng': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        'torch_rng': torch_state,
+        'cuda_rng': cuda_state,
     }
+
+
+def rng_state():
+    import numpy as np
+    import torch
+
+    return pack_rng_state(random.getstate(), np.random.get_state(), torch.get_rng_state(),
+                          torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
 
 
 def engine_state(payload):
@@ -527,7 +533,7 @@ def engine_state(payload):
     return {'engine_state_schema': ENGINE_STATE_SCHEMA, **payload, **rng_state()}
 
 
-def _validate_rng_state(saved):
+def _validate_rng_state(saved, *, require_cuda=False):
     import torch
 
     python_rng = saved.get('python_rng')
@@ -561,17 +567,34 @@ def _validate_rng_state(saved):
 
     def valid_torch_rng(value):
         return (isinstance(value, torch.Tensor) and value.dtype == torch.uint8
-                and value.ndim == 1 and value.numel() > 0)
+                and value.device.type == 'cpu' and value.layout == torch.strided
+                and value.ndim == 1 and value.is_contiguous() and value.numel() > 0)
 
-    if not valid_torch_rng(saved.get('torch_rng')):
+    torch_rng = saved.get('torch_rng')
+    if not valid_torch_rng(torch_rng):
         raise ValueError('Invalid Torch RNG checkpoint state')
-    cuda_rng = saved.get('cuda_rng')
+    try:
+        torch.Generator(device='cpu').set_state(torch_rng)
+    except RuntimeError as error:
+        raise ValueError('Invalid Torch RNG checkpoint state') from error
+
+    if 'cuda_rng' not in saved:
+        raise ValueError('Checkpoint is missing cuda_rng')
+    cuda_rng = saved['cuda_rng']
     if cuda_rng is not None and (not isinstance(cuda_rng, list) or not cuda_rng
                                  or any(not valid_torch_rng(value) for value in cuda_rng)):
         raise ValueError('Invalid CUDA RNG checkpoint state')
+    if require_cuda and (cuda_rng is None or len(cuda_rng) != torch.cuda.device_count()):
+        raise ValueError('CUDA RNG checkpoint state does not match the visible devices')
+    if require_cuda:
+        for index, state in enumerate(cuda_rng):
+            try:
+                torch.Generator(device=f'cuda:{index}').set_state(state)
+            except RuntimeError as error:
+                raise ValueError(f'Invalid CUDA RNG checkpoint state for device {index}') from error
 
 
-def load_engine_state(path, *, required, mmap=False):
+def load_engine_state(path, *, required, mmap=False, require_cuda=False):
     """Load tensors and primitives only; never allow pickle globals from a checkpoint."""
     import torch
 
@@ -581,7 +604,21 @@ def load_engine_state(path, *, required, mmap=False):
     missing = [key for key in required if key not in saved]
     if missing:
         raise ValueError('Checkpoint is missing ' + ', '.join(missing))
-    _validate_rng_state(saved)
+    _validate_rng_state(saved, require_cuda=require_cuda)
+    return saved
+
+
+def restore_checkpoint(path, identity, *, require_cuda=False):
+    from src.training.runtime_v3 import validate_checkpoint
+
+    path = Path(path)
+    validate_checkpoint(path, identity)
+    required = ('optimizer', 'scheduler', 'state', 'samplers')
+    saved = load_engine_state(path / 'engine.pt', required=required, require_cuda=require_cuda)
+    if any(not isinstance(saved[key], dict) for key in required):
+        raise ValueError('Invalid checkpoint engine state structure')
+    if type(saved['state'].get('step')) is not int:
+        raise ValueError('Invalid checkpoint training step')
     return saved
 
 
@@ -672,7 +709,7 @@ def run(config_path, output_root=None, stop_at_step=None, resume_from=None):
     from transformers import AutoTokenizer, set_seed
     from peft import LoraConfig, PeftModel, get_peft_model
     from src.training.rollout_v3 import GenerationCopy, HFRolloutEngine
-    from src.training.runtime_v3 import build_identity, prepare_output, validate_checkpoint
+    from src.training.runtime_v3 import build_identity, prepare_output
     from src.training.sampler_v3 import StratifiedSampler
     from src.training.sampling_v2 import generation_config, resolved_contract
     from src.training.teachers_v3 import TeacherPool
@@ -705,22 +742,17 @@ def run(config_path, output_root=None, stop_at_step=None, resume_from=None):
     probe = gen_copy.model if gen_copy else base
     contracts = {d: resolved_contract(probe, cfg, support, device) for d, cfg in configs.items()}
     identity = build_identity(c, contracts, ROOT)
+    saved = None
     if resume_from:
         c['resume_policy'] = 'archive_future_v2'
-        chosen = latest_valid_checkpoint(out, identity) if resume_from == 'latest' else resume_from
+        if resume_from == 'latest':
+            chosen, saved = latest_valid_checkpoint(out, identity)
+        else:
+            chosen = resume_from
         c['resume_from_checkpoint'] = str(chosen) if chosen else None
         print(f"[opd-v3] resume from {c['resume_from_checkpoint'] or 'scratch (no valid checkpoint)'}", flush=True)
-    saved = None
-    if c.get('resume_from_checkpoint'):
-        validate_checkpoint(c['resume_from_checkpoint'], identity)
-        saved = load_engine_state(
-            Path(c['resume_from_checkpoint']) / 'engine.pt',
-            required=('optimizer', 'scheduler', 'state', 'samplers'),
-        )
-        if any(not isinstance(saved[key], dict) for key in ('optimizer', 'scheduler', 'state', 'samplers')):
-            raise ValueError('Invalid checkpoint engine state structure')
-        if type(saved['state'].get('step')) is not int:
-            raise ValueError('Invalid checkpoint training step')
+    if c.get('resume_from_checkpoint') and saved is None:
+        saved = restore_checkpoint(c['resume_from_checkpoint'], identity, require_cuda=True)
     prepare_output(
         out, identity, saved['state']['step'] if saved else None, c['resume_policy'],
         metrics_contract='monotonic',

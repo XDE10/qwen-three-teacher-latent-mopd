@@ -14,6 +14,7 @@ import time
 import uuid
 from pathlib import Path
 
+from src.training.checkpoint_compat import compatible_checkpoint_lineage, compatible_checkpoint_sources
 from src.training.runtime_v2 import REQUIRED, file_identity, read, sha, write
 
 VERSION = 'opd-runtime-v3'
@@ -76,9 +77,15 @@ def check_identity(saved, current):
     if saved.get('schema') != VERSION or current.get('schema') != VERSION:
         raise ValueError('Run identity schema mismatch')
     if saved['hard'] != current['hard']:
-        differing = sorted(k for k in set(saved['hard']) | set(current['hard'])
-                           if saved['hard'].get(k) != current['hard'].get(k))
-        raise ValueError('Run identity mismatch (hard fields): ' + ', '.join(differing))
+        before, after = saved['hard'], current['hard']
+        differing = set(before) ^ set(after)
+        differing.update(key for key in before.keys() & after.keys() if before[key] != after[key])
+        if 'source_files' in differing and compatible_checkpoint_sources(before.get('source_files'), after.get('source_files')):
+            differing.remove('source_files')
+        if 'continuation' in differing and compatible_checkpoint_lineage(before.get('continuation'), after.get('continuation')):
+            differing.remove('continuation')
+        if differing:
+            raise ValueError('Run identity mismatch (hard fields): ' + ', '.join(sorted(differing)))
     return soft_differences(saved, current)
 
 
