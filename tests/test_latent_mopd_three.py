@@ -2,7 +2,9 @@ import json
 import math
 import pickle
 from pathlib import Path
+import random
 
+import numpy as np
 import pytest
 import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
@@ -310,3 +312,115 @@ def test_checkpoint_rejects_self_authenticated_pickle_reducer(tmp_path):
     with pytest.raises(pickle.UnpicklingError):
         restore_checkpoint(checkpoint, identity)
     assert not sentinel.exists()
+
+
+def test_explicit_legacy_checkpoint_migration_preserves_optimizer_and_rng(tmp_path):
+    from scripts import migrate_checkpoint_engine as migration
+    from src.training import latent_mopd_three as trainer, opd_v3
+    from src.training.runtime_v3 import VERSION, read, write
+
+    model = tiny_qwen(dtype=torch.float32)
+    optimizer = torch.optim.AdamW(model.parameters())
+    model(torch.tensor([[1, 2, 3]])).logits.square().mean().backward()
+    optimizer.step()
+    identity = {'schema': VERSION, 'hard': {'variant': 'latent'}, 'soft': {}}
+    trainer.save_checkpoint(tmp_path, model, optimizer, identity, 1, keep=1)
+    source = tmp_path / 'checkpoint-1'
+    destination = tmp_path / 'migrated' / source.name
+    engine = source / 'engine.pt'
+    legacy = {
+        'step': 1, 'optimizer': optimizer.state_dict(),
+        'python_rng': random.getstate(), 'numpy_rng': np.random.get_state(),
+        'torch_rng': torch.get_rng_state(), 'cuda_rng': None,
+    }
+    torch.save(legacy, engine)
+    manifest_path = source / 'checkpoint_manifest.json'
+    manifest = read(manifest_path)
+    manifest['engine.pt'] = trainer.file_digest(engine)
+    write(manifest_path, manifest)
+    before = trainer.verify_checkpoint_files(source)
+    observed_next = (random.random(), np.random.random(), torch.rand(4))
+
+    with pytest.raises(pickle.UnpicklingError):
+        trainer.restore_checkpoint(source, identity)
+    with pytest.raises(SystemExit):
+        migration.main([str(source), str(destination)])
+    assert not destination.exists()
+
+    assert migration.main([str(source), str(destination), '--trust-legacy-source']) == 0
+    saved = trainer.restore_checkpoint(destination, identity)
+    assert saved['step'] == 1 and read(destination / 'run_identity.json') == identity
+    copied_manifest = read(destination / 'checkpoint_manifest.json')
+    assert {k: v for k, v in copied_manifest.items() if k != 'engine.pt'} == {
+        k: v for k, v in manifest.items() if k != 'engine.pt'
+    }
+    resumed_model = Qwen2ForCausalLM.from_pretrained(destination / 'student')
+    resumed = torch.optim.AdamW(resumed_model.parameters())
+    resumed.load_state_dict(saved['optimizer'])
+    for before_state, after_state in zip(optimizer.state.values(), resumed.state.values(), strict=True):
+        for field in ('step', 'exp_avg', 'exp_avg_sq'):
+            torch.testing.assert_close(before_state[field], after_state[field])
+    opd_v3.restore_rng(saved)
+    assert (random.random(), np.random.random()) == observed_next[:2]
+    torch.testing.assert_close(torch.rand(4), observed_next[2])
+    assert trainer.verify_checkpoint_files(source) == before
+    with pytest.raises(ValueError, match='Destination must be a new'):
+        migration.migrate(source, destination)
+
+
+def test_reviewed_checkpoint_sources_remain_resumable_without_bypassing_identity():
+    from src.training.checkpoint_compat import LEGACY_SOURCES
+    from src.training.runtime_v3 import VERSION, check_identity, sha
+
+    targets = ('src/training/opd_v3.py', 'src/training/runtime_v3.py', 'src/training/latent_mopd_three.py')
+    other_source = 'src/losses/latent_opd.py'
+    root = Path(__file__).resolve().parents[1]
+    current = {'schema': VERSION, 'hard': {
+        'source_files': {path: sha(root / path) for path in (*targets, other_source)},
+        'config': {'steps': 62},
+    }}
+    saved_hashes = {**current['hard']['source_files'], **dict(zip(targets, LEGACY_SOURCES[0], strict=True))}
+    saved = {'schema': VERSION, 'hard': {**current['hard'], 'source_files': saved_hashes}}
+    assert check_identity(saved, current) == []
+    saved_hashes[other_source] = 'different'
+    with pytest.raises(ValueError, match='source_files'):
+        check_identity(saved, current)
+
+
+@pytest.mark.parametrize('invalid_rng', ['short_torch_rng', 'missing_cuda_rng'])
+def test_rng_preflight_falls_back_before_archiving(tmp_path, invalid_rng):
+    from src.training import latent_mopd_three as trainer, opd_v3
+    from src.training.runtime_v3 import VERSION, prepare_output, read, write
+
+    model = tiny_qwen(dtype=torch.float32)
+    optimizer = torch.optim.AdamW(model.parameters())
+    identity = {'schema': VERSION, 'hard': {'variant': 'latent'}, 'soft': {}}
+    for step in (1, 2):
+        trainer.save_checkpoint(tmp_path, model, optimizer, identity, step, keep=2)
+    broken = tmp_path / 'checkpoint-2'
+    engine = broken / 'engine.pt'
+    saved = torch.load(engine, weights_only=True)
+    if invalid_rng == 'short_torch_rng':
+        saved['torch_rng'] = saved['torch_rng'][:1]
+    else:
+        del saved['cuda_rng']
+    torch.save(saved, engine)
+    manifest_path = broken / 'checkpoint_manifest.json'
+    manifest = read(manifest_path)
+    manifest['engine.pt'] = trainer.file_digest(engine)
+    write(manifest_path, manifest)
+    trainer.verify_checkpoint_files(broken)
+    metrics = tmp_path / 'metrics.jsonl'
+    metrics.write_text('{"step": 1}\n{"step": 2}\n', encoding='utf-8')
+
+    global_rng = torch.get_rng_state()
+    selected, saved = trainer.latest_resumable_checkpoint(tmp_path, identity)
+    assert selected.name == 'checkpoint-1' and saved['step'] == 1
+    torch.testing.assert_close(torch.get_rng_state(), global_rng)
+    assert broken.exists() and not list(tmp_path.glob('resume_archive_*'))
+
+    opd_v3.restore_rng(saved)
+    prepare_output(tmp_path, identity, saved['step'], 'archive_future_v2')
+    assert metrics.read_text(encoding='utf-8') == '{"step": 1}\n'
+    assert not broken.exists()
+    assert len(list(tmp_path.glob('resume_archive_*/checkpoint-2'))) == 1

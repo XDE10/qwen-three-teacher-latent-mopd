@@ -138,6 +138,10 @@ def test_continuation_cli_extends_custom_parent_below_release_budget(tmp_path, m
     (parent / 'run_identity.json').write_text(json.dumps(identity(config, {})), encoding='utf-8')
     monkeypatch.setattr(trainer, 'tokenizer_audit', lambda _: (None, tokenizer_path, audit))
     monkeypatch.setattr(trainer, 'verify_checkpoint_files', lambda _: 'sealed-parent')
+    from types import SimpleNamespace
+    monkeypatch.setattr(trainer, 'restore_checkpoint', lambda *args, **kwargs: {
+        'step': 6, 'cuda_rng': ['fixture'], 'optimizer': {'state': {0: {'step': SimpleNamespace(item=lambda: 6)}}},
+    })
     monkeypatch.setattr(trainer, 'read_schedule', training_schedule)
     monkeypatch.setattr(runtime_v3, 'build_identity', identity)
     monkeypatch.setattr(trainer, 'build_identity', trainer.build_identity)

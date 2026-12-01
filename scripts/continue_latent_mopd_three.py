@@ -94,12 +94,16 @@ def serialize_plan(plan):
 
 
 def derive_hard(parent_hard, child_hard, lineage, output, target=DEFAULT_TARGET):
+    from src.training.runtime_v3 import VERSION, check_identity
+
     expected = copy.deepcopy(parent_hard)
     expected.pop('continuation', None)
     expected['config']['steps'] = target
     expected['config']['output_dir'] = str(Path(output).resolve())
-    if child_hard != expected:
-        raise ValueError('Continuation changed more than declared steps and output directory')
+    try:
+        check_identity({'schema': VERSION, 'hard': expected}, {'schema': VERSION, 'hard': child_hard})
+    except ValueError as error:
+        raise ValueError('Continuation changed more than declared steps and output directory') from error
     result = copy.deepcopy(child_hard)
     result['continuation'] = copy.deepcopy(lineage)
     return result
@@ -342,6 +346,7 @@ def main(argv=None):
 
     # Read-only pre-flight validation of any existing child directory BEFORE writing anything.
     completed = parent_step
+    saved_parent = None
     existing_schedule = output / 'extension_schedule.jsonl'
     if output.exists():
         if (output / 'run_identity.json').exists():
@@ -355,6 +360,13 @@ def main(argv=None):
             trainer.verify_completed_pinned_checkpoints(output, pin_steps, completed, min_step=parent_step + 1)
     if completed > stop:
         raise ValueError('The derived run has already passed the requested stop')
+    if completed == parent_step:
+        saved_parent = trainer.restore_checkpoint(parent_path, parent, require_cuda=True)
+        if saved_parent['step'] != parent_step or not saved_parent['cuda_rng']:
+            raise ValueError('Missing final optimizer or CUDA RNG state')
+        updates = (int(v['step'].item()) for v in saved_parent['optimizer']['state'].values())
+        if max(updates, default=0) != parent_step:
+            raise ValueError('Parent optimizer step differs')
 
     if args.plan_output:
         _write_bytes_atomic(args.plan_output, plan_bytes)
@@ -369,19 +381,16 @@ def main(argv=None):
         return identity
 
     def resume_child_or_parent(folder, identity):
+        nonlocal saved_parent
         if any(folder.glob('checkpoint-*')):
             return original_latest(folder, identity)
         if (folder / 'run_identity.json').exists():
             check_identity(json.loads((folder / 'run_identity.json').read_text(encoding='utf-8')), identity)
-        saved = trainer.restore_checkpoint(parent_path, parent)
-        optimizer = saved['optimizer']
-        if saved['step'] != parent_step or not saved['cuda_rng']:
-            raise ValueError('Missing final optimizer or CUDA RNG state')
-        if max(int(v['step'].item()) for v in optimizer['state'].values()) != parent_step:
-            raise ValueError('Parent optimizer step differs')
         print(json.dumps({'event': 'explicit_checkpoint_continuation',
                           'parent_step': parent_step, 'target': args.target_step,
                           'parent_seal': seal}), flush=True)
+        saved = saved_parent
+        saved_parent = None
         return parent_path, saved
 
     trainer.build_identity = child_identity

@@ -400,10 +400,11 @@ def verify_checkpoint_files(path, *, verify_optimizer=True):
     return hashlib.sha256(manifest_bytes).hexdigest()
 
 
-def restore_checkpoint(path, identity):
+def restore_checkpoint(path, identity, *, require_cuda=False):
     verify_checkpoint_files(path)
     check_identity(read(path / 'run_identity.json'), identity)
-    saved = opd.load_engine_state(path / 'engine.pt', required=('optimizer', 'step'), mmap=True)
+    saved = opd.load_engine_state(path / 'engine.pt', required=('optimizer', 'step'), mmap=True,
+                                  require_cuda=require_cuda)
     if not isinstance(saved['optimizer'], dict) or type(saved['step']) is not int:
         raise ValueError('Invalid checkpoint engine state structure')
     if saved['step'] != int(path.name.removeprefix('checkpoint-')):
@@ -418,7 +419,7 @@ def latest_resumable_checkpoint(output, identity):
     )
     for path in checkpoints:
         try:
-            return path, restore_checkpoint(path, identity)
+            return path, restore_checkpoint(path, identity, require_cuda=torch.cuda.is_available())
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, EOFError, pickle.UnpicklingError) as error:
             print(f'[latent-mopd-three] skipping {path.name}: {error}', flush=True)
     raise ValueError(f'No valid checkpoint matches the run identity in {output}')
@@ -475,11 +476,11 @@ def run(args, tokenizer, tokenizer_path, audit, schedule, assets):
     teachers = {d: load(path, torch.bfloat16).eval().requires_grad_(False) for d, path in teacher_paths.items()}
     engine = HFRolloutEngine(student, generation, contracts, SUPPORT, tokenizer.pad_token_id,
                              tokenizer.eos_token_id, args.rollout_batch)
-    prepare_output(output, identity, initial if args.resume else None, 'archive_future_v2')
     if saved is not None:
         # Restore after initialization, which can consume RNG during a cold start.
         opd.restore_rng(saved)
         del saved
+    prepare_output(output, identity, initial if args.resume else None, 'archive_future_v2')
     progress = RunProgress(output, identity, device)
     last = args.stop_at_step or args.steps
     with (output / 'metrics.jsonl').open('a', encoding='utf-8') as log:

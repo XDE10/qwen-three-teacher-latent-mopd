@@ -17,7 +17,21 @@ python -m src.training.latent_mopd_three latent \
   --resume
 ```
 
-The trainer verifies every file digest before deserializing `engine.pt` and automatically falls back to the highest valid checkpoint if the latest one is incomplete. Resume granularity is the **last sealed optimizer step** (interrupting mid-rollout restarts generation cleanly from that sealed step rather than resuming individual rollout microbatches). During `--resume`, `prepare_output()` stages replacement logs before archiving and atomically replaces live logs, verifying contiguous `metrics.jsonl` history `1..resume_step` for three-teacher runs (continuing to fail on corruption within `1..resume_step`, while legacy `opd_v3` uses an explicit monotonic contract) and safely archiving any future steps or truncated trailing log lines strictly after `resume_step` alongside post-rewind `phase_metrics.jsonl` entries (each run attempt also tags `phase_metrics.jsonl` events with an `attempt_id`). Because `hard` identity hashes tracked trainer source files, pinned package versions, and resolved paths (external `--assets-dir` tokenizers outside the repo are hashed relative to their configured `tokenizer_path`), resuming an older training state requires the matching source revision, environment, and path layout (standalone inference only needs `checkpoint-<N>/student/`). Note that `stage_weights()` reuses verified local weight bytes but currently still queries Hugging Face model metadata online on startup and segment re-entry.
+The trainer verifies every file digest before reading `engine.pt` with `weights_only=True`. It checks RNG state before selecting a checkpoint, skips invalid candidates in descending step order, and fails without archiving if none can resume. Resume granularity is the **last sealed optimizer step**. An interruption mid-rollout restarts generation from that step. During `--resume`, `prepare_output()` verifies a contiguous `metrics.jsonl` prefix `1..resume_step` for three-teacher runs (legacy `opd_v3` uses a monotonic contract). It stages replacement logs and archives future checkpoints, truncated trailing log lines, and phase events beyond the selected step. The hard identity checks the training recipe, pinned packages, resolved paths, and source digests. External `--assets-dir` tokenizers are hashed relative to the configured `tokenizer_path`. Exact source fingerprints for the reviewed checkpoint-format transition are accepted. Standalone inference only needs `checkpoint-<N>/student/`. `stage_weights()` reuses verified local weights and still queries Hugging Face model metadata on startup and segment re-entry.
+
+## Migrate a trusted legacy checkpoint
+
+Checkpoints saved before the new engine schema stored the NumPy RNG array in its legacy representation. Run the migration on CPU with the project's pinned dependencies:
+
+```bash
+python -m scripts.migrate_checkpoint_engine \
+  runs/formal/latent_mopd_three_latent/checkpoint-62 \
+  runs/migrated/checkpoint-62 --trust-legacy-source
+```
+
+The command verifies the source seal, loads with `weights_only=True` and a scoped NumPy allowlist, and publishes a verified copy at a new path with the same `checkpoint-<N>` name. The source stays intact. The copy retains student files, optimizer values, RNG values, and run identity. Engine serialization changes, so the new manifest digest identifies the migrated copy.
+
+For same-budget resume, keep a backup of the original checkpoint and place the migrated copy at its original `checkpoint-<N>` path within the existing run alongside its metrics. For a new derived run, point `--parent-checkpoint` at the migrated copy with the original parent metrics available in its run directory. For an existing derived run, use the same parent and seal recorded when it was created. Other recipe, path, package, and lineage mismatches still fail the usual checks.
 
 ## Derived Budget Continuation (e.g. Step 62 -> 80)
 
